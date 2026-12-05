@@ -116,6 +116,55 @@ test('请求校验：prompt 必填、n 范围、response_format、size、未知�
   });
 });
 
+test('模型不支持生图：400 model_not_supported，只列出当前配置可用的生图模型', async () => {
+  const duck = new MockDuckClient();
+  await withServer({ duck, config: makeConfig({ ...ADMIN }) }, async ({ baseUrl }) => {
+    const res = await v1Request(baseUrl, '/v1/images/generations', {
+      method: 'POST',
+      body: { model: 'claude-haiku-4-5', prompt: 'x' }
+    });
+    assert.equal(res.status, 400, res.text.slice(0, 300));
+    assert.equal(res.json.error.code, 'model_not_supported');
+    assert.equal(res.json.error.param, 'model');
+    const message = res.json.error.message;
+    // 只校验「可用模型列表」这一段：消息开头本来就会回显请求的模型 id。
+    const listMarker = 'Available image-generation models: ';
+    const listIndex = message.indexOf(listMarker);
+    assert.ok(listIndex > 0, `message must list available models: ${message}`);
+    const available = message.slice(listIndex + listMarker.length).split(',').map((id) => id.trim());
+    // 付费开关关闭：只提示免费生图模型
+    assert.deepEqual(available, ['gpt-6-luna', 'gpt-5.4-mini']);
+    assert.equal(duck.calls.imageGeneration.length, 0);
+  });
+});
+
+test('模型不支持生图（allowPaidModels=true）：提示包含付费生图模型', async () => {
+  const duck = new MockDuckClient();
+  const config = makeConfig({ ...ADMIN, duck: { allowPaidModels: true } });
+  await withServer({ duck, config }, async ({ baseUrl }) => {
+    const res = await v1Request(baseUrl, '/v1/images/generations', {
+      method: 'POST',
+      body: { model: 'mistral-small-2603', prompt: 'x' }
+    });
+    assert.equal(res.status, 400, res.text.slice(0, 300));
+    assert.equal(res.json.error.code, 'model_not_supported');
+    const message = res.json.error.message;
+    const listMarker = 'Available image-generation models: ';
+    const listIndex = message.indexOf(listMarker);
+    assert.ok(listIndex > 0, `message must list available models: ${message}`);
+    const available = message.slice(listIndex + listMarker.length).split(',').map((id) => id.trim());
+    assert.deepEqual(available, [
+      'gpt-6-luna',
+      'gpt-5.4-mini',
+      'gpt-5.6-terra',
+      'gpt-5.6-sol',
+      'claude-sonnet-5-5',
+      'claude-opus-5-5'
+    ]);
+    assert.equal(duck.calls.imageGeneration.length, 0);
+  });
+});
+
 test('配置关闭图片工具：400 tool_disabled', async () => {
   const duck = new MockDuckClient();
   const config = makeConfig({ ...ADMIN, tools: { imageGeneration: false } });

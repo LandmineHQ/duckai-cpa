@@ -9,7 +9,7 @@
  *   - 命中缓存但无历史链（例如画廊手工生成的第一张）→ 用「原始提示词 + assistant generated-image」补前缀；
  *   - 未命中缓存 → 新会话，参考图按 user 上传图（PNG ≤512）发送。
  */
-import { resolveModel, modelSupportsTool } from './models.js';
+import { resolveModel, modelSupportsTool, getStaticCatalog, isModelAvailable } from './models.js';
 import { badRequest, genId, nowSec, notFound, OpenAIError } from './errors.js';
 import { detectImageFormat, imageDataUri, imageMimeType, normalizeFormat } from '../duck/image-format.js';
 import { imagePixelSize, toUpstreamPngDataUrl } from '../duck/image-convert.js';
@@ -27,6 +27,19 @@ export const MAX_REFERENCE_IMAGES = 4;
 
 const SSE_PARTIAL_EVENT = { generation: 'image_generation.partial_image', edit: 'image_edit.partial_image' };
 const SSE_COMPLETED_EVENT = { generation: 'image_generation.completed', edit: 'image_edit.completed' };
+
+/**
+ * 当前配置下「真正可用」的生图模型 id 列表。
+ * 与 `resolveModel` 使用同一静态目录：未开启 `duck.allowPaidModels` 时付费模型不可用，
+ * 不支持 `image_generation` 的模型也不可用，二者都不应出现在错误提示的可选项中。
+ * @param {Record<string, any>} config
+ * @returns {string[]}
+ */
+export function listImageGenerationModelIds(config) {
+  return getStaticCatalog()
+    .filter((entry) => modelSupportsTool(entry, 'image_generation') && isModelAvailable(config, entry))
+    .map((entry) => entry.id);
+}
 
 /* ------------------------------------------------------------------ */
 /* 参数解析                                                            */
@@ -629,7 +642,15 @@ export async function handleImagesRequest(ctx, kind, assets = {}) {
   const params = parseImagesParams(ctx.body || {});
   const resolved = resolveModel(ctx.config, ctx.body?.model);
   if (!modelSupportsTool(resolved.model, 'image_generation')) {
-    throw badRequest(`Model "${resolved.id}" does not support image generation`, 'model', 'model_not_supported');
+    const available = listImageGenerationModelIds(ctx.config);
+    const suffix = available.length
+      ? ` Available image-generation models: ${available.join(', ')}`
+      : ' No image-generation model is currently available; enable duck.allowPaidModels or pick a model whose catalog entry supports image_generation.';
+    throw badRequest(
+      `Model "${resolved.id}" does not support image generation.${suffix}`,
+      'model',
+      'model_not_supported'
+    );
   }
   ctx.log.model = resolved.id;
   ctx.log.promptChars = params.prompt.length;

@@ -1434,3 +1434,132 @@ Chat Completions 没有官方的 assistant 图片字段，采用主流 OpenAI �
 - 上游请求标记：`chat()` 的 params 增加 `imageEndpoint: true`，**只用于测试 mock 区分图片端点**（`/v1/chat/completions` 带 image 工具时 `imageGeneration:true` 也会置位）；`DuckClient` 不会把它写进上游 body；
 - 管理后台画廊 `POST /admin/api/images/generate` 保存后也调用 `imageCache.indexImage`，因此手工生成的图同样可被 `/v1/images/edits` 的 sha256 / dHash 命中；该路由同样设 `imageEndpoint:true`；
 - `src/openai/images.js` 已删除（被 `images-api.js` 取代），不留兼容 shim。
+
+---
+
+## v2.71：DeepSeek 兼容的 Search / Fetch
+
+DeepSeek 的检索类客户端（如 `deepseek-search` 插件）按 `{base}{prefix}` 约定调用两个端点。网关在本版本提供兼容实现：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/v1/tools/search` | 借用 duck.ai 单轮 chat + 显式 `WebSearch` 工具，把 citations 映射成 DeepSeek `results[]` |
+| `POST` | `/v1/tools/fetch` | **完全由网关本地抓取**，不请求 duck.ai；HTML → Markdown |
+
+两者都需要 `Authorization: Bearer <API_KEY>`，且都是**无状态**的：不写 `history` / `responses` / `conversation_state` / `context_pdfs`，也不注入客户端工具协议。
+
+### `POST /v1/tools/search`
+
+请求体：
+
+```json
+{ "query": "vue 3.5 发布说明", "count": 10, "ori_question": "Vue 3.5 有什么新特性？", "localization": "zh-CN", "need_content": false }
+```
+
+| 字段 | 类型 | 必填 | 范围 / 默认 |
+| --- | --- | --- | --- |
+| `query` | string | 是 | 1–128 字符，`trim` 后非空 |
+| `count` | integer | 否 | 1–50，默认 10。**是返回条数上限，不承诺凑满**：实际条数取决于上游 citations 命中与 URL 去重结果，上游命中小于此值时不会用无关条目或臆造内容补齐 |
+| `ori_question` | string | 否 | ≤128 字符；仅用于消歧，不原样再搜 |
+| `localization` | string | 否 | ≤64 字符；duck.ai 后端无法真正生效，**接受但忽略** |
+| `need_content` | boolean | 否 | 默认 `false`；`true` 时对每条结果本地抓正文 |
+
+响应：
+
+```json
+{
+  "results": [
+    {
+      "id": 1,
+      "title": "…",
+      "url": "https://…",
+      "site_name": "…",
+      "date": "2026-03-04",
+      "summary": "…",
+      "snippet": "…",
+      "content": ""
+    }
+  ]
+}
+```
+
+**字段来源与降级（不伪造）**
+
+| 字段 | 来源 | 缺失时 |
+| --- | --- | --- |
+| `title` / `url` / `site_name` | 上游 `citations`（`title` / `url` / `site_name` 或 `domain`） | `title` 回落 `site_name`，再回落 `url`；`site_name` 可 `null` |
+| `date` | 上游 `published`（ISO 日期化） | `null`（解析不出日期时也返回 `null`，不下发非 ISO 的原文） |
+| `summary` | 模型按引用编号输出的 JSON 摘要 | `""`（解析失败不猜、不二次请求） |
+| `snippet` | 上游 `snippet`，否则 `summary` 前 200 字符 | `""` |
+| `content` | `need_content:true` 时的本地抓取正文 | `""`，并带 `fetch_error` 错误码 |
+
+`rerank_score` / `authority` **不返回**。duck.ai 的 citation 没有排序分数与权威度，填 0 或编造会误导调用方；DeepSeek 插件对「整批缺失」有内置处理，省略是安全契约。
+
+**Search 与其他 `/v1/*` 端点一样先走身份池。** `runDuckSearch` 在调用上游前执行 `ctx.selectIdentity({ sessionKey: null, paidModel })`：不这样做的话 `ctx.callUpstream` 会因缺少 `identityRoute` 而退化到全局队列，绕过 `IdentityPool` 的 per-identity `rps=1`（v2.71 审查修复）。该端点无状态，因此**不传** session key、不产生会话绑定。
+
+`paidModel` 与 `/v1/chat/completions` 同口径：`config.duck.allowPaidModels === true && searchModel.paid === true`（`searchModel.paid` 取自 `src/duck/models.js` 静态目录）。不传会让付费 `webTools.searchModel` 在 `allowPaidModels=true` 时错拿 free 身份。
+
+因此 Search 响应可能携带 `X-Duckai-Identity-Id` 与 `X-Duckai-Identity-Label` 头（与其他 `/v1/*` 端点一致，见上文「会话 → 身份路由（v2.4，`/v1/*`）」），持有 API key 的调用方可以从中看到池内身份 id 与标签。
+
+**`results[]` 的顺序以「正文实际引用」优先。** 上游 `citations` 一次返回的候选常远超 `count`（实测：10 条候选中模型只引用了 5 条），若按上游顺序截断会把被引用的靠后条目丢掉。因此实现先用 `orderSourcesForResults(sources, citations)` 把 `result.citations`（按正文 `CITATION_MARKER_RE` 出现顺序）排到前面，未引用的候选随后补齐，再做 `count` 截断。实测该项修复把 `summary` 填充率从 2/5 提升到 5/5。
+
+`need_content:true` 时单条抓取失败不影响整体：该条 `content:""` + `fetch_error`（如 `upstream_fetch_failed` / `response_too_large` / `url_forbidden`），其余正常返回。并发上限 `webTools.contentConcurrency`（默认 3）。
+
+**联网是显式启用的。** `/v1/tools/search` 会向上游发 `metadata.toolChoice.WebSearch = true`。该形状已于 2026-12-05 在真实上游验证：`canUseTools=true`、`toolCalls=1 ["WebSearch"]`、`toolResults=1`、`sources=5`，未报 4xx（更早的依据是 `docs/PROTOCOL.md` §4.3 的抓包，见 `docs/ACCEPTANCE.md` §2.69.5）。提示词只用于约束「必须检索」与输出摘要 JSON 的格式，不是联网的唯一驱动力。
+
+错误码：
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `invalid_query` / `invalid_count` / `invalid_ori_question` / `invalid_localization` / `invalid_need_content` | 参数越界（消息含范围） |
+| 400 | `tool_disabled` | `config.tools.webSearch = false` |
+| 400 | `model_not_supported` | 解析到的模型不支持 `web_search`；消息列出可用模型 |
+| 401 | `invalid_api_key` | 缺少 Bearer |
+| 429 | `queue_full` / `queue_timeout` | 上游队列满/超时（带 `Retry-After`） |
+
+### `POST /v1/tools/fetch`
+
+请求体 `{ "url": "https://example.com/article" }`，`url` 必须是绝对 http(s)、不含内嵌凭据、≤8192 字符。
+
+响应：
+
+```json
+{ "title": "…", "content": "# Markdown 正文", "truncated": false, "url": "https://…/final", "content_type": "text/html" }
+```
+
+抓取链路：`redirect: 'manual'` 逐跳处理（每跳重新过 SSRF 策略）→ 流式读取限制 `maxBytes` → charset 嗅探（header `charset` 或 `<meta charset>`）→ `@mozilla/readability` 抽正文 → `turndown` 转 Markdown。Readability 失败时回退 `document.body`，不返回空内容。
+
+**SSRF 策略的边界（v2.71 审查确认）**：默认拒绝 loopback / 私有 / 链路本地 / CGNAT / 组播 / 保留段，含 IPv4-mapped IPv6、6to4（`2002::/16`）与 NAT64（`64:ff9b::/96`）内嵌的 IPv4，重定向每一跳重新校验。两点已知限制：其一，校验用的是**本机** DNS 解析结果，连接阶段会再解析一次，理论上存在 DNS 重绑定窗口（当前 fetch 抽象层无法固化 IP，彻底修复需重构出网层）；其二，走代理时实际连接方是代理，代理侧的解析不受本地策略约束。该策略是纵深防御，不替代 API key 鉴权（`/v1/*` 强制 Bearer）。
+
+| HTTP | code | 场景 |
+| --- | --- | --- |
+| 400 | `invalid_url` | 语法非法 / 非 http(s) / 内嵌凭据 / 超长 |
+| 403 | `url_forbidden` | 目标解析到本机/内网/链路本地/组播地址（SSRF 防护，含重定向绕过） |
+| 413 | `response_too_large` | 超过 `maxBytes`（默认 2 MiB） |
+| 422 | `unsupported_content` | 非 HTML / 纯文本 / Markdown |
+| 429 | `upstream_rate_limited` | 目标站点 429（保留 `Retry-After`） |
+| 502 | `upstream_fetch_failed` / `too_many_redirects` | 目标非 2xx / 重定向超限 |
+| 504 | `fetch_timeout` | 超过 `timeoutMs`（默认 30s），含响应体读取阶段 |
+
+### 配置（`config.webTools`）
+
+| 键 | 默认 | 范围 | 说明 |
+| --- | --- | --- | --- |
+| `searchModel` | `null` | 模型 id | `null` → 回落 `duck.defaultModel`；不支持 `web_search` 时返回 400。后台可改（`ADMIN_EDITABLE_PATHS`） |
+| `timeoutMs` | `30000` | 1000–120000 | 单次抓取超时 |
+| `maxBytes` | `2097152` | 1 KiB–10 MiB | 单页响应体上限 |
+| `maxContentChars` | `120000` | 1000–500000 | 正文截断阈值（超限置 `truncated:true`） |
+| `maxRedirects` | `5` | 0–10 | 重定向跳数上限 |
+| `contentConcurrency` | `3` | 1–10 | `need_content` 抓取并发 |
+| `allowPrivateNetwork` | `false` | bool | 是否允许抓内网地址。**仅供受控内网部署与离线测试**，默认关闭以防 SSRF |
+
+### 行为变更：`webSearch:true` 现在显式生效（v2.71，BREAKING）
+
+此前 `DuckClient.chat()` 从不读取 `params.webSearch`，上游 body 只带 `canUseTools:true`，由模型自行决定是否联网；`src/duck/contract.js` 还把 `metadata.toolChoice.WebSearch` 列入禁止字段（v2.35 为规避续传问题而封）。本版本起：
+
+- `webSearch:true` 会注入 `metadata.toolChoice.WebSearch = true`（首轮 body）；
+- `contract.js` 的 `ALLOWED_TOOL_CHOICE_KEYS` 放开 `WebSearch`（仍拒绝非内置工具名）；
+- **续传不受影响**：`CONTINUATION_BODY_ALLOWED_KEYS` 本身不含 `metadata`，且 continuation / fallback body 都显式 `delete metadata`，因此「显式 toolChoice 只在首轮」是结构性保证；
+- 已知副作用：显式 toolChoice 的流在**带工具审批的续传**（如天气类 LocationPrompt）会被上游判 `409 continuation-restart-required: incompatible`（`docs/PROTOCOL-ERRORS.md` §8.2）。`_attemptChat` 已有兜底：识别该错误后去掉 `metadata` 重启一次。
+
+因此 `/v1/chat/completions` 与 `/v1/responses` 带 `web_search` 工具时，**现在会真正显式启用搜索**，而不再依赖模型自主判断。

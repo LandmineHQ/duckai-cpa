@@ -142,7 +142,18 @@ export const DEFAULT_CONFIG = Object.freeze({
   // v2.46：Responses API response chaining（previous_response_id）
   responses: { enabled: true, retentionDays: 7 },
   // v2.47：服务端会话模式（Chat Completions，需要 X-Session-Id）
-  conversations: { mode: 'auto', retentionDays: 7 }
+  conversations: { mode: 'auto', retentionDays: 7 },
+  // v2.71：DeepSeek Search & Fetch 兼容端点（/v1/tools/*）的运行参数。
+  //   searchModel: null → 回落 duck.defaultModel；fetch 完全由网关本地抓取，不走上游。
+  webTools: {
+    searchModel: null,
+    timeoutMs: 30000,
+    maxBytes: 2097152,
+    maxContentChars: 120000,
+    maxRedirects: 5,
+    contentConcurrency: 3,
+    allowPrivateNetwork: false
+  }
 });
 
 /** Config paths the dashboard may edit through PUT /admin/api/config. */
@@ -213,7 +224,9 @@ export const ADMIN_EDITABLE_PATHS = Object.freeze([
   'responses.enabled',
   'responses.retentionDays',
   'conversations.mode',
-  'conversations.retentionDays'
+  'conversations.retentionDays',
+  // v2.71：/v1/tools/search 的检索模型（留空 → duck.defaultModel）
+  'webTools.searchModel'
 ]);
 
 /** Editable by prefix (arbitrary keys below the prefix). */
@@ -620,6 +633,21 @@ function normalizeConversationsConfig(raw = {}) {
   };
 }
 
+function normalizeWebToolsConfig(raw = {}) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const searchModel =
+    typeof source.searchModel === 'string' && source.searchModel.trim() ? source.searchModel.trim().slice(0, 200) : null;
+  return {
+    searchModel,
+    timeoutMs: toInteger(source.timeoutMs, DEFAULT_CONFIG.webTools.timeoutMs, 1000, 120000),
+    maxBytes: toInteger(source.maxBytes, DEFAULT_CONFIG.webTools.maxBytes, 1024, 10 * 1024 * 1024),
+    maxContentChars: toInteger(source.maxContentChars, DEFAULT_CONFIG.webTools.maxContentChars, 1000, 500000),
+    maxRedirects: toInteger(source.maxRedirects, DEFAULT_CONFIG.webTools.maxRedirects, 0, 10),
+    contentConcurrency: toInteger(source.contentConcurrency, DEFAULT_CONFIG.webTools.contentConcurrency, 1, 10),
+    allowPrivateNetwork: toBoolean(source.allowPrivateNetwork, false)
+  };
+}
+
 function normalizeResponsesConfig(raw = {}) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const days = Number(source.retentionDays);
@@ -754,7 +782,9 @@ export function normalizeConfig(raw = {}) {
     // v2.46：Responses API response chaining
     responses: normalizeResponsesConfig(source.responses),
     // v2.47：服务端会话（Chat Completions 需要显式 session id）
-    conversations: normalizeConversationsConfig(source.conversations)
+    conversations: normalizeConversationsConfig(source.conversations),
+    // v2.71：DeepSeek Search & Fetch 兼容端点（/v1/tools/*）
+    webTools: normalizeWebToolsConfig(source.webTools)
   };
 }
 

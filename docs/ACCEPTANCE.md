@@ -1605,16 +1605,167 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 - `output_format:"webp"` 无编码器，保留上游原格式。
 - `response_format:"url"` 的签名 URL 未做 CDN 级缓存穿透测试（`Cache-Control: private, max-age=300`）。
 
+## 2.69 v2.71 DeepSeek Search & Fetch + 显式 web_search（2026-12-05）
+
+### 2.69.1 新增端点
+
+| 端点 | 实现 | 是否请求 upstream |
+| --- | --- | --- |
+| `POST /v1/tools/search` | 单轮 `DuckClient.chat` + 显式 `metadata.toolChoice.WebSearch`，`citations` → DeepSeek `results[]` | 是（1 次，走身份池与 rps=1 队列） |
+| `POST /v1/tools/fetch` | 网关本地 GET + 逐跳 SSRF 校验 + Readability + Turndown | **否** |
+
+两者都无状态：不写 `history` / `responses` / `conversation_state` / `context_pdfs`，不注入客户端工具协议。
+
+### 2.69.2 关键修复：`contract.js` 曾拦截合法的 `WebSearch`
+
+排查中发现 `src/duck/contract.js` 的 `ALLOWED_TOOL_CHOICE_KEYS` 只允许 `GenerateImage`，任何 `metadata.toolChoice.WebSearch` 都会在发出前被抛 `DuckContractError`（`forbidden body.metadata.toolChoice.WebSearch`）。这与协议文档直接矛盾：
+
+| 证据 | 结论 |
+| --- | --- |
+| `docs/PROTOCOL.md` §4.3「联网搜索（`metadata.toolChoice:{"WebSearch":true}`）」+ 2026-11-01 真实抓包事件序列 | 该字段是**上游真实支持的搜索触发方式** |
+| `docs/PROTOCOL.md` §3.3 字段表 | `metadata.toolChoice` 形如 `{"WebSearch":true}` / `{"GenerateImage":true}` |
+| `docs/DUCKAI-FEATURE-MAP.md` §源码依据 2 | `toolChoice` 只接受内置工具名，非内置名被静默忽略 |
+| `docs/PROTOCOL-ERRORS.md` §8.2 | v2.35 移除它的真实原因**只是续传判 `incompatible`**，不是上游拒绝 |
+
+即：v2.35 为规避续传问题，把合法字段一并封了。本版本按协议文档放开。
+
+### 2.69.3 变更清单
+
+- `src/duck/index.js`：`chat()` 的 `toolChoice` 增加 `if (params.webSearch) toolChoice.WebSearch = true`；
+- `src/duck/contract.js`：`ALLOWED_TOOL_CHOICE_KEYS` 加入 `'WebSearch'`（仍拒绝 `MyCustomTool` 等非内置名）；头注释更新；
+- `src/config.js`：新增 `webTools` 配置段 + `normalizeWebToolsConfig`；`ADMIN_EDITABLE_PATHS` 加 `webTools.searchModel`；
+- `src/web-tools/params.js`：参数校验（中文消息带范围）；
+- `src/web-tools/url-policy.js`：SSRF 策略（IPv4/IPv6 全段 + IPv4-mapped + 逐跳重定向复核）；
+- `src/web-tools/fetch-document.js`：抓取 + 转换（`redirect:'manual'`、流式 `maxBytes`、charset 嗅探、Readability 失败回退 body）；
+- `src/web-tools/search-provider.js`：`citations` → `results[]` 映射（含 `orderSourcesForResults` 的被引用优先排序）、摘要 JSON 提取、并发 `need_content`；
+- `src/web-tools/index.js` + `src/app/routes/v1/tools.js`：handler 与路由注册。
+
+### 2.69.4 已验证（离线）
+
+| 命令 | 结果 |
+| --- | --- |
+| `node --test --test-isolation=none tests/deepseek-tools.test.js` | **33 / 33 PASS** |
+| `node --test --test-isolation=none tests/duck-client.test.js tests/duck-contract-and-pdf.test.js` | **19 / 19 PASS**（含新增「未请求时不注入」「两 toolChoice 共存」） |
+| `node --test --test-isolation=none tests/continuation-v235.test.js` | **3 / 3 PASS**（含新增「首轮带 toolChoice、续传剥掉 metadata」） |
+| `npm run build:web` | 成功（`web/assets/index-ZpXUFaQJ.js` 851.85 kB） |
+| `node scripts/build-check.mjs` | **16 passed, 0 failed** |
+| `npm test` | **659 / 659 PASS，fail 0**（duration 306.6 s） |
+
+覆盖点：参数全范围错误码、401、`tool_disabled`、`model_not_supported`（含可用模型清单）、`citations` 映射与去重、`count` 截断、被引用优先排序、空 `citations`、摘要 JSON 非法时留空、`need_content` 抓取与单条失败降级、HTML→Markdown、纯文本、逐跳重定向、重定向超限、非 2xx、429 + `Retry-After`、`maxBytes`、`maxContentChars` 截断、不支持内容类型、默认拒绝内网（SSRF）、IPv4/IPv6 地址段判定。
+
+### 2.69.5 真实上游实测（2026-12-05，`scripts/probe-websearch.mjs` + `scripts/probe-tools-search.mjs`）
+
+用户授权消耗匿名额度后，经 `http://127.0.0.1:10808` 代理对真实 duck.ai 执行了两段探针。**网络前提**：直连出口被 `HTTP 451 ERR_COUNTRY_NOT_SUPPORTED` 拒绝；Node 的 `fetch` **不读** `HTTP_PROXY`/`HTTPS_PROXY` 环境变量，两支探针都显式传 `config.proxy`（可用 `PROBE_PROXY` 覆盖）。
+
+**协议层（`probe-websearch.mjs`）**
+
+| 观测项 | 实测值 |
+| --- | --- |
+| 实际发出的 `metadata` | `{"toolChoice":{"WebSearch":true}}` |
+| 上游接受情况 | `canUseTools=true`，未报 4xx |
+| `toolCalls` / `toolResults` | `1 ["WebSearch"]` / `1` |
+| `onSearchResults` 流式回调次数 | 5 |
+| `result.sources` / `result.citations` | 5 / 1 |
+| `citations[0]` 真实形状 | `{id,url,title,domain,rootDomain,published:"September 01, 2024",chunkIds}` |
+| `published` 填充率 | 4 / 5（形如 `"September 01, 2024"`，非 ISO；`toIsoDate` 经 `new Date()` 可正确转成 `2024-09-01`） |
+| `siteName` 填充率 | **0 / 5** |
+| `snippet` 填充率 | **0 / 5** |
+
+结论：`site_name` 回落 `domain`、`snippet` 回落 `summary` 前 200 字符是**必要设计**，不是过度防御——上游这两个字段稳定为空。
+
+**全链路（`probe-tools-search.mjs`，查询「Vue 3.5 主要新特性」，`count:5`）**
+
+| 观测项 | 实测值 |
+| --- | --- |
+| `runDuckSearch` 耗时 | 13644 ms（另一次 16515 ms） |
+| `model` | `gpt-6-luna` |
+| 模型回复长度 | 1269 字符，末尾确实输出了 `{"summaries":[...]}` 代码块 |
+| `results` 条数 | 5 |
+| **`summary` 填充率（修复后）** | **5 / 5** |
+| `need_content` 本地抓取 | **5 / 5 成功，零 `fetch_error`** |
+| 抓取正文长度 | 2540–18848 字符，`truncated` 全 `false` |
+| Readability 抽出的 title | 与上游 title 一致或更完整（如 `"Announcing Vue 3.5 | The Vue Point"`） |
+
+**实测驱动的修复：`orderSourcesForResults`（被引用优先）**
+
+首轮探针暴露 `summary` 只有 **2/5**。根因不在提示词：上游 `citations` 一次给出 10 条候选，模型正文只引用了编号 `1、2、7、9、10` 的 5 条，而原实现直接取 `sources` 前 `count` 条，把被引用的靠后条目截掉，其 `summary` 全部落空（重测那一轮引用的 `1、2、8、9、20` 同理，其中 `20` 号必然落在前 5 条之外）。
+
+修复：新增 `orderSourcesForResults(sources, citations)`，把 `result.citations`（正文实际引用、按 `CITATION_MARKER_RE` 顺序）排到前面，未引用的候选按上游顺序补齐，再做 `count` 截断。用实测形态（10 条候选 + 引用 `[1,2,7,9,10]`）补了 2 个单测。重测后 `summary` 由 2/5 升至 **5/5**。
+
+**仍未覆盖**
+
+- Cloudflare 挑战页、纯 JS 渲染站点的 Readability 抽取质量未实测；
+- 真实上游 409 `continuation-restart-required` 的兜底重启未实测（`CONTINUATION_BODY_ALLOWED_KEYS` 不含 `metadata`、continuation/fallback body 均显式 `delete metadata`、`tests/continuation-v235.test.js` 已有离线结构断言）；
+- `/v1/tools/search|fetch` 未经由 HTTP 网关端到端跑过（探针直接调用 `runDuckSearch` / `fetchDocument`，路由与鉴权由离线用例覆盖）。
+
+### 2.69.6 全量回归
+
+`npm test`（`--test-isolation=none --test-concurrency=1`）：**666 / 666 PASS，fail 0，cancelled 0，skipped 0**，duration 314245.3741 ms（2026-12-05 全量回归实测）。
+
+基线 623（`ce2c877`）。到 `252d97e` 为止新增 36 例：`tests/deepseek-tools.test.js` 33 例 + `duck-client.test.js` 2 例（未请求时不注入 / 两 toolChoice 共存）+ `continuation-v235.test.js` 1 例（首轮带 toolChoice、续传剥掉 metadata）。其中 `deepseek-tools.test.js` 的 2 例（`orderSourcesForResults` 的被引用优先排序、`summary` 不因截断丢失）来自 2.69.5 的真实上游实测：首轮实测暴露 `summary` 仅 2/5，修复后重测为 5/5。
+
+2.69.7 的审查修复新增 **7** 例（659 → 666，与全量实测一致，`deepseek-tools.test.js` 33 → 40）：`url-policy` 的 6to4/NAT64 与 `192.0.0.0/16` 边界、`runDuckSearch` 选身份顺序、「无 `selectIdentity` 的上下文仍可用」、`date` 时区矩阵、读体超时 → 504、`paidModel` 同口径、e2e 身份池回归。定向实跑：`node --test --test-isolation=none tests/deepseek-tools.test.js` 在 UTC-4 与 `TZ=Asia/Shanghai` 下均 **40 / 40 PASS**（5622.8254 ms / 5732.8461 ms）。`node scripts/build-check.mjs`：**16 passed, 0 failed**。
+
+### 2.69.7 对抗式代码审查（2026-12-05，两路 subagent）
+
+派两个只读 subagent 对 `ce2c877..252d97e` 做对抗式审查：一路查**协议与安全**（路由/鉴权、SSRF、队列、错误语义、秘密泄露），一路查**接口契约与测试充分性**（字段降级、排序去重、测试盲点、文档一致性）。
+
+**过程如实记录**：两路初版审查（安全侧 `edd0899b`、契约侧 `16e7727a`）都因**上下文超限**失败（`HTTP 400: The latest turn, system instructions and tools exceed the configured contextWindow`），原因是要求它们「通读全量 diff」。按「指定文件 + 指定疑点」收窄范围后重跑：安全侧 `e5a8c998` 返回实质报告；契约侧第一次重跑（`edd0899b` 复用）仍超限，改派 `9a779337` 后返回了**完整实质报告**。两路报告均已落地，无「由主流程替代审查者背书」的情形。
+
+收窄审查粒度是本轮唯一的流程经验：给 subagent 的审查范围必须是「文件清单 + 编号问题」，不能是「通读区间内的全部改动」。
+
+#### 采纳并修复
+
+| 问题 | 证据 | 修复 | 回归用例 |
+| --- | --- | --- | --- |
+| Search 绕过身份池：`runDuckSearch` 未调 `ctx.selectIdentity`，`callUpstream` 因 `ctx.identityRoute?.identityId` 为空而退化到全局 queue（`src/app/http/context.js:72/96-141/148/164`），绕过 `IdentityPool.run` 的 per-identity `rps=1`（`src/duck/identity-pool.js:1857`）；而 `chat.js:1064`/`responses.js:635`/`compact.js:495` 都有这一步 | 源码调用链（契约审查） | `search-provider.js` 在 `callUpstream` 前 `await ctx.selectIdentity({ sessionKey: null, paidModel })`（无会话，不产生绑定） | 「上游调用前先选身份」断言调用次数、`{sessionKey:null, paidModel}` 与先后顺序；**「身份池回归」走真实 server + 真 IdentityPool**，断言响应头 `X-Duckai-Identity-Id`、该身份 `queueStats().requests >= 1`、`listBindings().total === 0`、upstream 日志 `identityId` 一致 |
+| Search 未传 `paidModel`：`chat.js:1065-1067` 用 `config.duck.allowPaidModels === true && resolved.model.paid` 决定 `selectIdentity({paidModel})`，Search 只传 `{sessionKey:null}` → `context.js:98` 默认 `paidModel=false` → `identity-pool.js:1274` 的 `_candidates(false)` 只挑 free 身份。付费 `searchModel` + `allowPaidModels=true` 时会拿 free 身份跑付费模型 | 契约审查 | 新增 `resolveSearchModelDetails(config)` 返回 `{ id, paid }`，`runDuckSearch` 与 `chat.js` 同口径计算 `paidModel` | 「paidModel 与 chat.js 同口径」三组二维用例（付费+开启→`true`，付费模型+开启→`false`，默认→`false`），并先断言 `resolveSearchModelDetails` 的 `{id, paid}` |
+| `isPrivateIPv4` 用 `a===192 && b===0` 把整个 `192.0.0.0/16` 拒掉（注释只写了两个 /24），`192.0.3.0/24` 起是已分配的全局单播 | 安全审查 + 复核 | 收紧为 `octets[2]===0 \|\| octets[2]===2` | 「文档段边界正确」包含 `192.0.3.1`/`192.0.9.9`/`192.0.255.254` 放行 |
+| 6to4（`2002::/16`）与 NAT64 well-known prefix（`64:ff9b::/96`）内嵌的 IPv4 未解码，`2002:a9fe:a9fe::` 等价于 `169.254.169.254` | 安全审查 | 新增 `embeddedTransitionIPv4`，解出嵌入 IPv4 后复用 `isPrivateIPv4`；Teredo 等带位翻转的机制不做推断（猜错会误杀公网） | 「6to4 / NAT64 内嵌私网被拦，公网不误拦」5 拦 4 放 |
+| 响应体读取阶段的超时不会被映射成 504：`AbortSignal.timeout()` 的 abort reason 是 `TimeoutError`（DOMException code 23，实测），而 `src/openai/errors.js:128` 的 `isAbortError` 只认 `AbortError`/`AbortSignal`/`ABORT_ERR`，异常会以非 `OpenAIError` 逃逸成 500 | 安全审查 + 实测 `reason.name` | `fetch-document.js` 新增 `mapReadFailure` 包住 `readBodyWithLimit`：超时 → 504 `fetch_timeout`，客户端断开 → 原样抛（server 记 499），`OpenAIError`（含 413）原样透传 | 「读体阶段超时 → 504 `fetch_timeout`」用「只发响应头不结束响应体」的本地站点触发 |
+| `toIsoDate` 解析失败时返回 `text.slice(0, 40)` 原文，与 `docs/API.md` 承诺的「`date` 为 ISO 日期或 `null`」不符 | 主流程源码核查 | 解析失败返回 `null`；不再把不可解析的原文伪装成日期 | 「`date` 矩阵」的自由文本分支（`Sep 2024 前后`、`最近一周`） |
+| **`toIsoDate` 时区 off-by-one**：`new Date('September 01, 2024')` 按**本地时区午夜**解析再 `toISOString()` 转 UTC，在 UTC+8 部署上得到 `2024-08-31`（早一天）。实测证据：`TZ=Asia/Shanghai` 下 `new Date('September 01, 2024').toISOString().slice(0,10) === '2024-08-31'`，同一表达式在 UTC-4 得到 `2024-09-01`。上游实测 `published` 正是 `"September 01, 2024"`（§2.69.5），因此这不是理论风险 | 契约审查 + 实测复现 | `toIsoDate` 全面重写：英文长日期（含缩写）与 ISO date-only 一律走 `Date.UTC` + 回读校验（`date.getUTCFullYear/Month/Date` 与入参比对，防止 `2024-02-31` 被滚成 3 月 2 日）；只有带显式时区（`Z`/`±HH:MM`）的字符串才按真实 instant 走 `new Date` | 「`date` 矩阵」10 条固定值断言 + 显式时区用例（`2024-09-01T23:30:00-04:00` → `2024-09-02`）。**未给 `npm test` pin `TZ`**：生产实现必须与运行时区无关，pin 只会掩盖缺陷。双时区实跑：UTC-4 与 `TZ=Asia/Shanghai` 均 40/40 通过 |
+| `count` 在 `docs/API.md` 只写「1–50，默认 10」，易被读成承诺条数 | 契约审查 | 文档补「是返回条数上限，不承诺凑满」；实现不变（补齐只能靠编造） | 文档改动，无新增用例 |
+| Search 响应会新增 `X-Duckai-Identity-Id` / `X-Duckai-Identity-Label` 头（`context.js:128-138`），等于向 API key 持有者暴露池内身份 id 与标签 | 契约审查 | **不特殊处理**，与 `/v1/*` 其他端点一致（`chat`/`responses`/`compact`/`images` 都走同一 `selectIdentity`）；仅在文档中记录为知情项 | e2e 用例直接断言该头存在，把行为固化下来 |
+
+**反向验证的范围要说清**：上一批 4 个用例（`192.0.0.0/16` 边界、6to4/NAT64、读体超时、`date` 降级）做过 `git stash` 反向验证——撤掉三处源码修复后重跑，这 4 例全部失败（`stash pop` 已恢复），证明它们确实覆盖到缺陷而不是空跑。
+
+本轮新增的两例（`paidModel` 二维、e2e 身份池）**未做 stash 反向验证**：`paidModel` 用例是对 `selectIdentity` 入参的直接断言，e2e 用例断言的是响应头 `X-Duckai-Identity-Id`、该身份 `queueStats().requests`、`listBindings().total` 与 upstream 日志 `identityId` 四个可观察量——若 `selectIdentity` 被移除，`identityRoute` 为空、这四个量都会同时不成立。时区修复另有独立证据：旧实现在 `TZ=Asia/Shanghai` 下把 `September 01, 2024` 判成 `2024-08-31`，新实现在 UTC-4 与 UTC+8 下都返回 `2024-09-01`。
+
+#### 经复核**不成立**（不采纳）
+
+| 审查意见 | 反证 |
+| --- | --- |
+| 压缩炸弹可绕过 `maxBytes` | undici 透明解码 `content-encoding`，`response.body` 给的是**解压后**流，`total += value.byteLength` 统计的就是解压后字节；`content-length` 预检读到压缩长度只会更早拒绝 |
+| 重定向 `hop >= maxRedirects` 有 off-by-one | `maxRedirects=0` 允许初始请求、遇首个 3xx 即拒，语义正确；`maxRedirects=5` 恰好允许 5 跳 |
+| `allowPrivateNetwork` 提前 return 会短路协议/凭据校验 | 提前 return 位于协议（`url-policy.js:137`）、内嵌凭据（`:140`）、hash 清理（`:143`）之后 |
+| `ctx.proxy` 未注入，Fetch 与 `need_content` 会绕过代理直连 | `src/http/server.js:306` 的 `baseContext` 含 `proxy`，`src/app/http/context.js:52` 的 `...baseContext` 已并入 ctx；`web-tools/index.js` 与 `search-provider.js` 的代理分支有效 |
+| `extractSummaries` 固定取第一个 `summaries` 块，会取错 | 实现从**最后一个**候选块向前遍历，`JSON.parse` 失败 `continue`，只接受 `summaries` 为数组的块 |
+| `orderSourcesForResults` 之后结果不足 `count` 时应补齐 | `count` 是上限而非承诺条数；补齐只能靠未引用的候选或编造，前者已在 `orderSourcesForResults` 里按上游顺序追加，后者违反「不伪造」 |
+
+#### 已知限制（未修，记录取舍）
+
+- **DNS 重绑定 TOCTOU**：`assertUrlAllowed` 解析一次、`fetchImpl` 连接时再解析一次，攻击者可用 TTL=0 的权威 DNS 让两次结果不同。**未能修**：Node 内置 `globalThis.fetch` 不接受 undici 8.x 的 dispatcher（实测 `UND_ERR_INVALID_ARG: invalid onRequestStart method`），而 `src/duck/proxy.js:492` 显式丢弃 `dispatcher`，因此无法在当前 fetch 抽象层固化 IP。彻底修复需自建 undici Agent 并同时处理代理/直连与 SNI/Host，属于出网层重构，超出本端点范围。**不采用「连接前再校验一次」**：它只缩小窗口不消除，且制造虚假的安全感。
+- **走代理时代理侧的解析不受本地策略约束**：SSRF 校验基于本机 DNS 解析，实际连接由代理完成时，代理可自行解析到内网。这是部署前提，不是代码缺陷。
+- **风险主体**：`/v1/*` 已强制 Bearer API key（`src/app/routes/v1/index.js:32`），上述 SSRF 是「默认拒绝」的纵深防御，不等于对持有有效 key 的调用方的访问控制。
+- **Readability 抽取质量**：Cloudflare 挑战页、纯 JS 渲染站点未实测（见 2.69.5）。
+- **`need_content=true` 会抓取全部 `count` 条结果**：包括模型正文未引用、仅由 `orderSourcesForResults` 按上游顺序补齐的条目。`count=10` 时一次 API 调用最多发出 10 个出网请求（`contentConcurrency` 限并发，不限总量），因此 SSRF 面随 `count` 线性放大。**本轮不改**：DeepSeek 契约里 `need_content` 覆盖全部返回条目，只抓被引用条目会让未引用条目的 `content` 恒为空，反而违反契约。缓解手段是 `url-policy.js` 的默认拒绝（含 6to4/NAT64 解码、逐跳重定向复核）与 `webTools.maxBytes`/`timeoutMs`，调用方可用更小的 `count` 自行收敛。
+
+#### 审查覆盖不到的（未覆盖，不声称已验证）
+
+- **e2e 身份池用例的边界**：它证明「真实 server + 真实 IdentityPool 下，`/v1/tools/search` 会拿到池内身份并走该身份的队列」。它不证明并发场景下的 `rps=1` 节流时序（单请求无法观察排队），也不覆盖 `paidModel=true` 时 `_candidates(true)` 挑订阅身份的完整链路（离线环境没有 subscribed 身份）。
 ---
 
-## 2.69 v2.71 连接测试：侧栏溢出与图文压缩（2026-12-05）
+## 2.70 v2.71 连接测试：侧栏溢出与图文压缩（2026-12-05）
 
-> 用户诉求（原文要点）：playground「连接测试」实测发现两个问题——
+> 本节对应 `origin/main` 的连接测试与压缩修复；与上一节 Search/Fetch 是同一版本下并行开发的两组改动，合入时统一重编号以避免重复。
+
+**用户诉求（原文要点）**：playground「连接测试」实测发现两个问题——
 > （1）左侧会话预览列表超出侧栏，显示不完整；
 > （2）右侧「压缩会话」点击后，上下文摘要没放在会话最底部而出现在会话中央，且压缩内容不完整、跳过了图片。
 > 要求先检查分析原因，再计划修复。
 
-### 2.69.1 根因
+### 2.70.1 根因
 
 | # | 现象 | 根因 | 性质 |
 | --- | --- | --- | --- |
@@ -1624,7 +1775,7 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 | 4 | 压缩内容不完整（长历史） | chat 回退路径的 `fitTranscript` 把超预算转写文本裁成「只保留尾部」，早期历史被静默丢弃，仅留一行 `[...earlier conversation truncated...]` | 后端缺陷 |
 | 5 | 重复压缩重复摘要旧历史 | 每次手动压缩都从会话起点重新 `splitForCompact`，`coveredMessageCount` 被覆盖为本轮条数；第二次压缩会把已压缩前缀再摘要一遍，下一轮 chat 也会重发该前缀 | 后端缺陷 |
 
-### 2.69.2 修复
+### 2.70.2 修复
 
 | 层 | 文件 | 改动 |
 | --- | --- | --- |
@@ -1641,7 +1792,7 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 
 契约与错误码详见 [COMPACT.md](COMPACT.md) §7。
 
-### 2.69.3 实测结果
+### 2.70.3 实测结果
 
 | 检查项 | 命令 | 结果 |
 | --- | --- | --- |
@@ -1664,7 +1815,7 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 - 落库摘要的 JSON 中不含 PDF base64（`JVBERi` 前缀）；
 - WebP 图片（存储层接受、pdf-lib 无法嵌入）→ HTTP **502 `summary_image_incomplete`**，且 `session.summary` 保持 `null`，证明失败不落库、不降级成无图摘要。
 
-### 2.69.4 视觉验收（离线 mock 网关）
+### 2.70.4 视觉验收（离线 mock 网关）
 
 用 `tests/helpers/test-server.js` 的 `startTestServer`（真实 `src/http/server.js` + `MockDuckClient` + 临时 dataDir）启动本地网关，
 用本机 Chrome（headless + CDP，`Page.captureScreenshot` + `Runtime.evaluate`）打开 `#/chat`，
@@ -1693,10 +1844,10 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 > 窄于 `lg` 断点时侧栏是隐藏抽屉（`-translate-x-full`），不参与布局，因此未做 400px 视口断言；
 > `docs/screenshots/v271-sidebar-narrow.png` 为 1024×900。（该目录已在 `.gitignore`，截图仅作本地证据。）
 
-### 2.69.5 未覆盖与未验证
+### 2.70.5 未覆盖与未验证
 
 - **全量**：`npm test` → **647 / 647 PASS，fail 0**（duration 309.7 s；基线 626，本次新增 `tests/compact-bounds.test.js` 8 例、`tests/live-image-pdf-verdict.test.js` 9 例、`tests/compact.test.js` +2 例、`tests/web-compact-v212.test.js` +2 例）。
-- **本轮修正的自身误判**：侧栏的首版修复（把 `[&>div]:!block` 写在 ScrollArea 根节点）实际未生效——Radix 的 `display:table` 在 Viewport 的子级 Content 上；仅靠 jsdom 的 `className` 断言无法发现。已改为 `viewportClassName` 精确下钻，并由真实 Chrome 几何量确认（见 §2.69.4）。
+- **本轮修正的自身误判**：侧栏的首版修复（把 `[&>div]:!block` 写在 ScrollArea 根节点）实际未生效——Radix 的 `display:table` 在 Viewport 的子级 Content 上；仅靠 jsdom 的 `className` 断言无法发现。已改为 `viewportClassName` 精确下钻，并由真实 Chrome 几何量确认（见 §2.70.4）。
 - **上游能否读懂 PDF 里的图片：已验证（2026-12-05，`gpt-6-luna`）。** 方法：用 `pngjs` 生成两张 128×128 纯色 PNG（红、蓝），
   历史文本中**不出现任何颜色词**，两张图只挂在 `messages[].images[]` 上，经 `createContextPdf({strictImages:true})`
   渲染成 3 页 PDF（`imageCount=2`）后作为 `files` 发送，要求模型按原顺序只报主色。

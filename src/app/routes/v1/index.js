@@ -7,6 +7,7 @@ import { createCompactRoutes } from './compact.js';
 import { createImagesRoutes } from './images.js';
 import { createModelsRoutes } from './models.js';
 import { createResponsesRoutes } from './responses.js';
+import { createToolsRoutes } from './tools.js';
 
 export function createV1Route({ config }) {
   const router = createRouter([
@@ -14,7 +15,8 @@ export function createV1Route({ config }) {
     ...createChatRoutes(),
     ...createCompactRoutes(),
     ...createResponsesRoutes(),
-    ...createImagesRoutes()
+    ...createImagesRoutes(),
+    ...createToolsRoutes()
   ]);
 
   return {

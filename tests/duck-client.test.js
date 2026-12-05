@@ -273,9 +273,8 @@ test('chat({webSearch:true})：tool-result.citations → sources/citations/clean
     );
 
     const call = chatCalls(mock.calls)[0];
-    // v2.35：不再用 toolChoice 强制 WebSearch（会让天气类 continuation 判 incompatible）；
-    // 浏览器默认只发 canUseTools:true，模型自行决定是否联网。
-    assert.equal(call.body.metadata, undefined);
+    // v2.71：显式注入 metadata.toolChoice.WebSearch（v2.35 曾刻意移除，见 src/duck/index.js 注释）。
+    assert.equal(call.body.metadata?.toolChoice?.WebSearch, true);
 
     assert.equal(result.sources.length, 2);
     assert.equal(result.sources[0].url, 'https://www.accuweather.com/en/us/new-york-city/10007/weather-forecast/349727');
@@ -330,6 +329,43 @@ test('chat({imageGeneration:true})：只取 generate-image success，丢弃 imag
 /* ------------------------------------------------------------------ */
 /* 错误与重试                                                          */
 /* ------------------------------------------------------------------ */
+
+test('chat()：未请求 webSearch 时不注入 toolChoice.WebSearch（metadata 缺省）', async () => {
+  const mock = installFetchMock(makeRoutes(() => sseResponse(TEXT_SSE)));
+  try {
+    const client = makeClient(FAST_CLIENT);
+    await client.init();
+    await client.chat({ model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }, {});
+
+    const call = chatCalls(mock.calls)[0];
+    assert.equal(call.body.metadata, undefined, '无 tool 意图时不应出现 metadata');
+    assert.equal(call.body.canUseTools, true, 'canUseTools 始终保持 true');
+  } finally {
+    mock.restore();
+  }
+});
+
+test('chat({webSearch:true, imageGeneration:true})：两个 toolChoice 同时注入', async () => {
+  const mock = installFetchMock(makeRoutes(() => sseResponse(IMAGE_SSE)));
+  try {
+    const client = makeClient(FAST_CLIENT);
+    await client.init();
+    await client.chat(
+      {
+        model: 'gpt-6-luna',
+        webSearch: true,
+        imageGeneration: true,
+        messages: [{ role: 'user', content: '搜一下再画' }]
+      },
+      {}
+    );
+
+    const call = chatCalls(mock.calls)[0];
+    assert.deepEqual(call.body.metadata, { toolChoice: { WebSearch: true, GenerateImage: true } });
+  } finally {
+    mock.restore();
+  }
+});
 
 test('418 ERR_CHALLENGE：自动刷新挑战并重试一次，最终成功（v2 保留 418 传输层重试）', async () => {
   let attempt = 0;

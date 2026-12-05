@@ -4,7 +4,14 @@
  * 确保发往 POST /duckchat/v1/chat 的请求体和请求头：
  *   1. 不缺失任何必需字段（否则上游 400 或 continuation 判 incompatible）；
  *   2. 不多出任何未知/禁止字段（如 canUseWebSearch、canUploadFiles、style、aspectRatio、
- *      metadata.toolChoice.WebSearch、x-duckai-client-tools、续传带 durableStream/metadata 等）。
+ *      x-duckai-client-tools、续传带 durableStream/metadata 等）。
+ *
+ * v2.71 变更：`metadata.toolChoice.WebSearch` 从禁止列表移入允许列表。
+ * 依据 docs/PROTOCOL.md §4.3（真实抓包：`metadata.toolChoice:{"WebSearch":true}` 触发
+ * tool-call(WebSearch) → tool-result(citations) 事件序列）与 §3.3 字段表。
+ * 已知副作用（docs/PROTOCOL-ERRORS.md §8.2）：显式 toolChoice 的流在工具审批续传时会被
+ * 上游判为 409 continuation-restart-required: incompatible。因此它只允许出现在**首轮** body；
+ * continuation / fallback body 仍必须剥掉 metadata（见 src/duck/index.js）。
  */
 export class DuckContractError extends Error {
   constructor(message, meta = {}) {
@@ -71,7 +78,9 @@ export const FORBIDDEN_CHAT_HEADERS = new Set([
 ]);
 
 const ALLOWED_USER_PART_TYPES = new Set(['text', 'image', 'file']);
-const ALLOWED_TOOL_CHOICE_KEYS = new Set(['GenerateImage']);
+// v2.71：WebSearch 与 GenerateImage 都是上游真实支持的内置工具
+// （docs/PROTOCOL.md §4.3 / docs/DUCKAI-FEATURE-MAP.md §源码依据 2：只接受内置工具名）。
+const ALLOWED_TOOL_CHOICE_KEYS = new Set(['GenerateImage', 'WebSearch']);
 
 function validateUserMessage(msg, index, errors) {
   if (!Array.isArray(msg.content) || msg.content.length === 0) {
