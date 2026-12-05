@@ -420,6 +420,14 @@ export interface SessionSummaryInfo {
   createdAt?: number | null;
   model?: string | null;
   auto?: boolean;
+  /** v2.19：摘要覆盖的消息数 / 位置（anchorIndex 仅记录覆盖边界，UI 固定在历史末尾展示）。 */
+  anchorIndex?: number | null;
+  anchorMessageId?: string | null;
+  trigger?: string | null;
+  /** v2.71：本轮摘要覆盖的图片数（含后，便于确认图片已纳入摘要）。 */
+  imageCount?: number | null;
+  /** v2.71：超长历史分块摘要的块数（1 = 未分段）。 */
+  chunks?: number | null;
   /** v2.12：压缩节省的字符数。 */
   savedChars?: number | null;
   savedCharacters?: number | null;

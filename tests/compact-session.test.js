@@ -318,6 +318,81 @@ test('/v1 X-Session-Id：自动压缩、summary 复用、重启后保留', async
 });
 
 /* ------------------------------------------------------------------ */
+/* 含图压缩与累计覆盖（v2.71）                                          */
+/* ------------------------------------------------------------------ */
+
+const PNG_1X1_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==';
+
+async function sendMessageWithImages(env, sessionId, content, images) {
+  const res = await fetch(`${env.baseUrl}/admin/api/test/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    method: 'POST',
+    headers: adminHeaders(env),
+    body: JSON.stringify({ content, ...(images ? { images } : {}) })
+  });
+  const events = await readSSEResponse(res).catch(() => []);
+  return { status: res.status, events };
+}
+
+test('手动 compact：保留图片、累计覆盖、下一轮不重复发送旧前缀', async () => {
+  await withServer({ config: makeConfig(compactConfig({ triggerChars: 1000000, keepRecentMessages: 2 })) }, async (env) => {
+    const session = await createSession(env, 'image compact', 'gpt-6-luna');
+
+    // 4 轮对话，其中第 1 轮带图片；手动构造 >keepRecent 的历史。
+    for (let round = 0; round < 4; round += 1) {
+      const images = round === 0 ? [{ b64: PNG_1X1_B64, format: 'png' }] : undefined;
+      const result = await sendMessageWithImages(
+        env,
+        session.id,
+        `第 ${round + 1} 轮：订单 A-102 与客户回电安排。${'约束说明。'.repeat(6)}`,
+        images
+      );
+      assert.equal(result.status, 200, `round ${round + 1} 应成功`);
+    }
+
+    const beforeSummaryCalls = env.duck.calls.summarize.length;
+    const first = await adminRequest(env.baseUrl, `/admin/api/test/sessions/${encodeURIComponent(session.id)}/compact`, {
+      method: 'POST',
+      body: {}
+    });
+    assert.equal(first.status, 200, first.text);
+    const summarizeCalls = env.duck.calls.summarize.slice(beforeSummaryCalls);
+    assert.equal(summarizeCalls.length, 1, '手动压缩应调用一次摘要');
+    const summarizedMessages = summarizeCalls[0].request.messages;
+    assert.ok(
+      summarizedMessages.some((message) => Array.isArray(message.images) && message.images.length > 0),
+      '压缩请求必须保留图片（不得只传文本）'
+    );
+    const firstCovered = first.json.summary.coveredMessageCount;
+    assert.ok(firstCovered > 0, '应记录覆盖条数');
+
+    // 重复压缩：不得再次摘要已覆盖前缀，覆盖数必须单调累计。
+    const beforeSecond = env.duck.calls.summarize.length;
+    const second = await adminRequest(env.baseUrl, `/admin/api/test/sessions/${encodeURIComponent(session.id)}/compact`, {
+      method: 'POST',
+      body: {}
+    });
+    assert.equal(second.status, 200, second.text);
+    assert.ok(second.json.summary.coveredMessageCount >= firstCovered, '覆盖数不得回退');
+    if (env.duck.calls.summarize.length > beforeSecond) {
+      const secondMessages = env.duck.calls.summarize[beforeSecond].request.messages;
+      const firstTexts = new Set(summarizedMessages.map((message) => message.content));
+      const overlap = secondMessages.filter((message) => firstTexts.has(message.content));
+      assert.equal(overlap.length, 0, '第二次压缩不得重复摘要已覆盖的消息');
+    }
+
+    // 下一轮聊天：旧前缀必须被摘要替代，只发最近消息。
+    const beforeChat = env.duck.calls.chat.length;
+    const chat = await sendMessageWithImages(env, session.id, '继续：总结一下订单状态。');
+    assert.equal(chat.status, 200);
+    const sent = env.duck.calls.chat[beforeChat]?.messages || [];
+    const sentText = JSON.stringify(sent);
+    assert.equal(sentText.includes('第 1 轮'), false, '不得重复发送已压缩的旧历史');
+    assert.ok(sentText.includes('[对话摘要]'), '应携带压缩摘要');
+  });
+});
+
+/* ------------------------------------------------------------------ */
 /* 模型能力 API                                                        */
 /* ------------------------------------------------------------------ */
 

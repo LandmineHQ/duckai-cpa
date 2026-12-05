@@ -12,11 +12,12 @@ import {
   normalizeToolCalls
 } from '../../openai/chat.js';
 import {
+  assertCompactionFallbackAllowed,
   buildCompactedSystemPrompt,
   evaluateCompactionTrigger,
   getCompactConfig,
   parseCompactionMarkers,
-  splitForCompact,
+  planCompactionSplit,
   summarizeConversation
 } from '../../openai/compact.js';
 import { isPaidModel, resolveModel, resolveReasoningEffort } from '../../openai/models.js';
@@ -155,9 +156,9 @@ function validateSessionSettings(ctx, body, { isCreate = false } = {}) {
  * @returns {Array<{role: 'user'|'assistant', content: string}>}
  */
 function buildConversation(historyMessages, { appendUserContent, appendUserImages = [] } = {}) {
-  /** @type {Array<{role: 'user'|'assistant', content: string, images?: Array<any>}>} */
+  /** @type {Array<{id?: string, role: 'user'|'assistant', content: string, images?: Array<any>}>} */
   const conversation = [];
-  const push = (role, text, images = []) => {
+  const push = (role, text, images = [], id = undefined) => {
     const cleanImages = Array.isArray(images) ? images.filter(Boolean) : [];
     if ((!text || !text.trim()) && !cleanImages.length) return;
     if (conversation.length > 0 && conversation[conversation.length - 1].role === role) {
@@ -167,6 +168,7 @@ function buildConversation(historyMessages, { appendUserContent, appendUserImage
       return;
     }
     conversation.push({
+      ...(id ? { id } : {}),
       role,
       content: text || '',
       ...(cleanImages.length ? { images: cleanImages } : {})
@@ -175,7 +177,7 @@ function buildConversation(historyMessages, { appendUserContent, appendUserImage
   for (const message of Array.isArray(historyMessages) ? historyMessages : []) {
     if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
     if (message.role === 'assistant' && message.error) continue; // never replay failed turns
-    push(message.role, typeof message.content === 'string' ? message.content : '', message.images);
+    push(message.role, typeof message.content === 'string' ? message.content : '', message.images, message.id);
   }
   while (conversation.length > 0 && conversation[0].role === 'assistant') conversation.shift();
   if (appendUserContent !== undefined || appendUserImages.length > 0) {
@@ -183,6 +185,7 @@ function buildConversation(historyMessages, { appendUserContent, appendUserImage
   }
   return conversation;
 }
+
 
 
 async function handleSessions(ctx, parts) {
@@ -225,12 +228,15 @@ async function handleSessions(ctx, parts) {
       const session = await ctx.sessions.getSession(sessionId);
       if (!session) throw notFound(`Session "${sessionId}" not found`, 'session_not_found');
       const compactConfig = getCompactConfig(ctx.config);
-      const compactSplit = splitForCompact(buildConversation(session.messages), compactConfig.keepRecentMessages);
+      const compactSplit = planCompactionSplit(buildConversation(session.messages), {
+        keepRecentMessages: compactConfig.keepRecentMessages,
+        summary: session.summary ?? null
+      });
       ctx.json(200, {
         session,
         messages: session.messages,
         summary: session.summary ?? null,
-        compactable: compactSplit.history.length > 0
+        compactable: compactSplit.compactable
       });
       return;
     }
@@ -287,7 +293,10 @@ async function handleSessionCompact(ctx, sessionId) {
   const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
   const compactConfig = getCompactConfig(ctx.config);
   const conversation = buildConversation(session.messages);
-  const split = splitForCompact(conversation, compactConfig.keepRecentMessages);
+  const split = planCompactionSplit(conversation, {
+    keepRecentMessages: compactConfig.keepRecentMessages,
+    summary: session.summary ?? null
+  });
   if (!split.history.length) {
     // 短会话没有可压缩历史：按 no-op 返回，前端显示“无需压缩”，不要把按钮点击变成错误。
     ctx.json(200, {
@@ -297,8 +306,8 @@ async function handleSessionCompact(ctx, sessionId) {
       messageCount: session.messages.length,
       summary: session.summary ?? null,
       summaryChars: session.summary?.text?.length || 0,
-      coveredMessageCount: 0,
-      coveredPairCount: 0,
+      coveredMessageCount: split.coveredOffset,
+      coveredPairCount: session.summary?.coveredPairCount || 0,
       trigger: 'manual',
       session
     });
@@ -323,7 +332,8 @@ async function handleSessionCompact(ctx, sessionId) {
       trigger: 'manual',
       savedChars: historyChars,
       tokenThreshold: session.pendingCompaction?.thresholdTokens ?? null,
-      anchorId: split.history[split.history.length - 1]?.id || null
+      anchorId: split.history[split.history.length - 1]?.id || null,
+      coveredMessageCount: split.coveredMessageCount
     });
   } catch (error) {
     ctx.logger?.warn?.('manual compact failed', { error: error.message, code: error.code || null });
@@ -375,7 +385,18 @@ async function handleSessionSummary(ctx, sessionId) {
       : previous.coveredMessageCount || 0,
     coveredPairCount: Number.isFinite(body.coveredPairCount) ? body.coveredPairCount : previous.coveredPairCount || 0,
     anchorId: body.anchorId ?? previous.anchorId ?? null,
+    // v2.71：编辑摘要文本时保留覆盖边界，否则 UI 会丢失“已覆盖多少条”的语义。
+    anchorIndex: Number.isFinite(body.anchorIndex)
+      ? Math.max(0, Math.trunc(body.anchorIndex))
+      : previous.anchorIndex ?? null,
+    anchorMessageId: body.anchorMessageId ?? previous.anchorMessageId ?? null,
+    imageCount: Number.isFinite(body.imageCount) ? body.imageCount : previous.imageCount ?? 0,
+    chunks: Number.isFinite(body.chunks) ? body.chunks : previous.chunks ?? 1,
     baseCompactionId: body.baseCompactionId ?? previous.baseCompactionId ?? null,
+    contextPdf:
+      body.contextPdf && typeof body.contextPdf === 'object'
+        ? body.contextPdf
+        : previous.contextPdf ?? null,
     trigger: 'manual',
     savedChars: Number.isFinite(body.savedChars) ? body.savedChars : previous.savedChars || 0,
     tokenThreshold: Number.isFinite(body.tokenThreshold) ? body.tokenThreshold : previous.tokenThreshold ?? null,
@@ -434,21 +455,45 @@ async function generateAssistantReply(ctx, params) {
   }
   let activeConversation = conversation;
   let compactedInfo = null;
+  let previousSummary = null;
+  let sessionState = null;
+  try {
+    sessionState = await ctx.sessions.getSession(sessionId);
+    previousSummary = sessionState?.summary ?? null;
+  } catch {
+    previousSummary = null;
+  }
   const compactConfig = getCompactConfig(ctx.config);
-  const compactSplit = splitForCompact(conversation, compactConfig.keepRecentMessages);
+  // v2.71：已有摘要时只对未被覆盖的历史做切分，避免重复摘要与重复发送旧前缀。
+  // 旧摘要的覆盖边界失效（重试截断/covered 超出当前长度/锚点丢失）时 plan 会标记
+  // summaryUsable=false，此时不得再注入旧摘要。
+  const compactSplit = planCompactionSplit(conversation, {
+    keepRecentMessages: compactConfig.keepRecentMessages,
+    summary: previousSummary
+  });
+  const usableSummary = compactSplit.summaryUsable ? previousSummary : null;
+  // 已有可用摘要：本轮热区是**全部未覆盖消息**，不是 split.recent。
+  // 只发 recent 会丢掉“上次摘要之后、最近 N 条之前”的未覆盖历史。
+  if (usableSummary) {
+    systemPrompt = buildCompactedSystemPrompt(systemPrompt, usableSummary);
+    activeConversation = compactSplit.uncovered.length ? compactSplit.uncovered : compactSplit.recent;
+    compactedInfo = {
+      compacted: true,
+      summary: usableSummary,
+      summaryChars: usableSummary.text.length,
+      coveredMessageCount: usableSummary.coveredMessageCount,
+      coveredPairCount: usableSummary.coveredPairCount,
+      trigger: usableSummary.trigger
+    };
+    ctx.log.compacted = true;
+    ctx.log.summaryChars = usableSummary.text.length;
+    ctx.log.coveredMessageCount = usableSummary.coveredMessageCount;
+  }
   if (compactConfig.enabled && compactSplit.compactable) {
-    let previousSummary = null;
-    let sessionState = null;
-    try {
-      sessionState = await ctx.sessions.getSession(sessionId);
-      previousSummary = sessionState?.summary ?? null;
-    } catch {
-      previousSummary = null;
-    }
+    // 触发只看未覆盖热区：不能再拿全历史减 coveredPairCount，否则累计压缩后会每轮重复摘要。
     const triggerEval = evaluateCompactionTrigger({
       config: ctx.config,
-      messages: conversation,
-      summary: previousSummary,
+      messages: compactSplit.uncovered,
       model: resolved
     });
     const shouldSummarize = params.forceCompact === true || triggerEval.should;
@@ -460,11 +505,12 @@ async function generateAssistantReply(ctx, params) {
           model: compactConfig.model || resolved.id,
           maxSummaryChars: compactConfig.maxSummaryChars,
           systemPrompt,
-          previousSummary,
+          previousSummary: usableSummary,
           trigger: params.forceCompact === true ? 'manual' : triggerEval.trigger || 'tokens',
           savedChars: historyChars,
           tokenThreshold: sessionState?.pendingCompaction?.thresholdTokens ?? null,
-          anchorId: compactSplit.history[compactSplit.history.length - 1]?.id || null
+          anchorId: compactSplit.history[compactSplit.history.length - 1]?.id || null,
+          coveredMessageCount: compactSplit.coveredMessageCount
         });
         await ctx.sessions.updateSession(sessionId, {
           summary,
@@ -486,26 +532,14 @@ async function generateAssistantReply(ctx, params) {
         ctx.log.summaryChars = summary.text.length;
         ctx.log.coveredMessageCount = summary.coveredMessageCount;
       } catch (error) {
+        // 图片/PDF/输入预算等完整性错误必须显式上报，不能被“回退裁剪”吞掉。
+        assertCompactionFallbackAllowed(error);
         ctx.logger?.warn?.('context compaction failed; falling back to trim', {
           error: error.message,
           code: error.code || null
         });
         ctx.log.compactError = error.message;
       }
-    } else if (previousSummary) {
-      systemPrompt = buildCompactedSystemPrompt(systemPrompt, previousSummary);
-      activeConversation = compactSplit.recent;
-      compactedInfo = {
-        compacted: true,
-        summary: previousSummary,
-        summaryChars: previousSummary.text.length,
-        coveredMessageCount: previousSummary.coveredMessageCount,
-        coveredPairCount: previousSummary.coveredPairCount,
-        trigger: previousSummary.trigger
-      };
-      ctx.log.compacted = true;
-      ctx.log.summaryChars = previousSummary.text.length;
-      ctx.log.coveredMessageCount = previousSummary.coveredMessageCount;
     }
   }
   const guarded = guardConversation(activeConversation, systemPrompt, ctx.config?.context || {});
@@ -626,16 +660,21 @@ async function generateAssistantReply(ctx, params) {
           // v2.11: upstream conversation-limit → try real compaction first; only
           // fall back to aggressive trim if summarization fails.
           const compactConfig2 = getCompactConfig(ctx.config);
-          const split2 = splitForCompact(conversation, compactConfig2.keepRecentMessages);
+          const previousSession2 = await ctx.sessions.getSession(sessionId).catch(() => null);
+          const split2 = planCompactionSplit(conversation, {
+            keepRecentMessages: compactConfig2.keepRecentMessages,
+            summary: previousSession2?.summary ?? null
+          });
           if (compactConfig2.enabled && split2.compactable) {
             try {
-              const previousSession = await ctx.sessions.getSession(sessionId);
               const summary = await summarizeConversation(ctx, {
                 history: split2.history,
                 model: compactConfig2.model || resolved.id,
                 maxSummaryChars: compactConfig2.maxSummaryChars,
                 systemPrompt,
-                previousSummary: previousSession?.summary || null
+                previousSummary: split2.summaryUsable ? previousSession2?.summary ?? null : null,
+                anchorId: split2.history[split2.history.length - 1]?.id || null,
+                coveredMessageCount: split2.coveredMessageCount
               });
               await ctx.sessions.updateSession(sessionId, { summary, contextTrimmed: true });
               const retrySystemPrompt = buildCompactedSystemPrompt(systemPrompt, summary);
@@ -656,6 +695,7 @@ async function generateAssistantReply(ctx, params) {
                 })
               );
             } catch (compactError) {
+              assertCompactionFallbackAllowed(compactError);
               ctx.logger?.warn?.('compact-on-limit failed; falling back to trim', {
                 error: compactError.message,
                 code: compactError.code || null
