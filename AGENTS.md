@@ -125,7 +125,19 @@ data/                运行时数据（不入库；含敏感文件）
   每个参数可单独重置，底部「危险 / 高级操作」卡片放静默清理开关与「重置全部模型配置」。
 - **压缩**：只对白名单模型自动压缩；触发按 pair / `activationTargetPairCount`（不按字符）；
   `gpt-6-luna` 等不自动压缩（会话上限时只能新会话，见 `docs/CONTEXT-TOKENS.md`）。
+  **v2.71**：含图历史**绝不**走原生 `/summarize`（它只接受 `{role,text}`），改为把完整历史 + 原图渲染成
+  `conversation-context.pdf`（`strictImages`，≤15 页）作为 `files` 发 chat；任一图片未能嵌入 → 502
+  `summary_image_incomplete`，超页 → 413 `summary_pdf_capacity_exceeded`，均不落库、不降级成文本占位。
+  纯文本超预算按完整消息分块滚动合并（不再静默截尾）；单条超预算 → 413 `summary_input_too_large`。
+  重复压缩按 `coveredMessageCount` 累计切分，只摘要上次保留的尾部。
+  **累计边界（v2.71 审查补强）**：已有摘要时，本轮热区是全部 `uncovered`（未覆盖消息），未达新阈值也要发送，
+  不得用 `recent` 代替；`coveredMessageCount > 当前消息数`、锚点丢失或重试截断到覆盖范围内时，旧摘要视为失效并从头重建；
+  触发按 uncovered 计算（`coveredPairCount=0`），避免累计后每轮重复摘要。
+  分块预算按 `serializeMessages` 真实长度计算并逐块校验 `<= inputCharsLimit`，不静默截短既有摘要。
+  自动压缩与 `/v1` 的 catch 不得吞掉上述严格错误（含 `summary_pdf_render_failed`）；只有普通上游失败才回退裁剪。
 - **摘要 UI**：内联在触发点（`anchorIndex` 之后），不是消息流顶部。
+  **v2.71 起（BREAKING）**：连接测试（`#/chat`）的摘要卡固定渲染在**历史消息最末尾**、流式草稿之前；
+  `anchorIndex` 仅作为覆盖边界元数据保留，不再用于定位渲染。会话历史（`#/history`）仍按原始消息展示。
 - **JSON 持久化（v2.40）**：SQLite 为唯一列表/状态存储；不要再新增 JSON 快照。当前只保留 `data/config.json`（运行配置）、
   `data/identity.json`（全局身份密钥）、`data/pairing.json`（恢复码）。连接测试会话/压缩摘要/统计/managed keys 已分别写入
   `test_sessions`、`chat_summaries`、`meta.stats.*`、`meta.keys.managed`（旧 JSON 仅首启导入一次，随后可归档到 `data/legacy-json-archive/`）。

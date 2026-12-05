@@ -105,8 +105,10 @@ export function evaluateCompactionTrigger({ config, messages, summary = null, mo
   const cfg = getCompactConfig(config);
   const modelId = typeof model === 'string' ? model : model?.id || model?.model || null;
   const supported = isCompactionSupportedModel(modelId || model);
+  // v2.71：调用方必须传“尚未被 summary 覆盖的热区”。这里不能再拿全历史减
+  // coveredPairCount —— 覆盖单位是消息，合并/重试/失败消息都会让 pair 数失真，
+  // 累计压缩后还可能每轮重复触发摘要。
   const activePairs = countPairs(messages);
-  const coveredPairCount = Number.isFinite(summary?.coveredPairCount) ? Math.max(0, summary.coveredPairCount) : 0;
   const activationTargetPairCount = getActivationTargetPairCount(model);
   const chars = contentChars(messages);
   const charFallback = cfg.triggerChars > 0 && chars > cfg.triggerChars;
@@ -116,23 +118,20 @@ export function evaluateCompactionTrigger({ config, messages, summary = null, mo
       duckShouldCompact({
         model: modelId || model,
         pairCount: activePairs,
-        coveredPairCount,
+        coveredPairCount: 0,
         activationTargetPairCount: activationTargetPairCount > 0 ? activationTargetPairCount : null,
         allowPairFallback: true,
         messageCount: Array.isArray(messages) ? messages.length : 0
       }) === true;
   } catch {
-    pairTrigger =
-      activationTargetPairCount > 0
-        ? coveredPairCount < activationTargetPairCount && activePairs >= activationTargetPairCount
-        : activePairs >= 4 && activePairs - coveredPairCount >= 4;
+    pairTrigger = activationTargetPairCount > 0 ? activePairs >= activationTargetPairCount : activePairs >= 4;
   }
   const should = cfg.enabled && supported && (pairTrigger || charFallback);
   return {
     should,
     supported,
     activePairs,
-    coveredPairCount,
+    coveredPairCount: 0,
     activationTargetPairCount,
     charFallback,
     pairTrigger,
@@ -252,6 +251,81 @@ export function splitForCompact(conversation, keepRecentMessages) {
   };
 }
 
+/**
+ * v2.71：把“本轮新摘要输入”与“本轮必须保留的未覆盖热区”分开。
+ * - history：本轮要送去摘要的未覆盖前缀（不含已覆盖部分）；
+ * - recent：生成本轮新摘要后保留的尾部；
+ * - uncovered：此前摘要未覆盖的全部消息；未达新摘要阈值时必须整体发送，
+ *   不能用 recent 代替，否则会丢掉未覆盖的中间消息。
+ * 旧摘要的覆盖边界失效（重试截断、超出当前长度、锚点丢失）时视为不可用，
+ * 从 0 全量重建，避免把现存消息误判成“已压缩”。
+ * @param {Array<Record<string, any>>} conversation
+ * @param {{ keepRecentMessages?: number, summary?: Record<string, any> | null }} options
+ */
+export function planCompactionSplit(conversation, { keepRecentMessages, summary = null } = {}) {
+  const messages = Array.isArray(conversation) ? conversation : [];
+  const text = summary && typeof summary.text === 'string' ? summary.text.trim() : '';
+  const coveredCount = Number.isFinite(summary?.coveredMessageCount)
+    ? Math.max(0, Math.trunc(summary.coveredMessageCount))
+    : 0;
+  const anchorId =
+    typeof summary?.anchorMessageId === 'string' && summary.anchorMessageId
+      ? summary.anchorMessageId
+      : typeof summary?.anchorId === 'string' && summary.anchorId
+        ? summary.anchorId
+        : null;
+  let coveredOffset = 0;
+  let summaryUsable = Boolean(text);
+  if (summaryUsable && coveredCount > messages.length) {
+    // 截断/重试后旧边界已不可信：不得 clamp 后假装全部覆盖。
+    summaryUsable = false;
+  }
+  if (summaryUsable) {
+    const hasIds = messages.some((message) => message && (message.id || message.messageId));
+    if (hasIds) {
+      const index = anchorId
+        ? messages.findIndex((message) => message?.id === anchorId || message?.messageId === anchorId)
+        : -1;
+      if (index >= 0) {
+        coveredOffset = index + 1;
+      } else {
+        // 锚点丢失无法证明覆盖范围；安全兜底是从头重建而不是相信计数。
+        summaryUsable = false;
+      }
+    } else if (coveredCount > 0) {
+      // OpenAI 回放消息没有 id，只能使用计数边界（已确认不超过当前长度）。
+      coveredOffset = coveredCount;
+    }
+  }
+  const uncovered = messages.slice(coveredOffset);
+  const split = splitForCompact(uncovered, keepRecentMessages);
+  return {
+    history: split.history,
+    recent: split.recent,
+    compactable: split.compactable,
+    uncovered,
+    coveredOffset,
+    coveredMessageCount: coveredOffset + split.history.length,
+    summaryUsable: summaryUsable && uncovered.length > 0
+  };
+}
+
+/** 自动摘要可以回退普通上游失败，但不能吞掉内容完整性/容量错误。 */
+export function assertCompactionFallbackAllowed(error) {
+  const code = error?.code || error?.detail?.code || error?.errorDetail?.code || null;
+  if (
+    code === 'summary_image_incomplete' ||
+    code === 'summary_image_renderer_unavailable' ||
+    code === 'summary_pdf_capacity_exceeded' ||
+    code === 'context_pdf_capacity_exceeded' ||
+    code === 'summary_input_too_large' ||
+    code === 'summary_pdf_render_failed' ||
+    error?.detail?.reason === 'font_missing'
+  ) {
+    throw error;
+  }
+}
+
 export function shouldCompactConversation(config, conversation, systemPrompt = '') {
   const cfg = getCompactConfig(config);
   if (!cfg.enabled) return false;
@@ -307,7 +381,19 @@ export function normalizeSummary(raw, { model = null, coveredMessageCount = 0, p
     savedChars: Number.isFinite(source.savedChars) ? Math.max(0, Math.trunc(source.savedChars)) : 0,
     tokenThreshold: Number.isFinite(source.tokenThreshold) ? Math.max(0, Math.trunc(source.tokenThreshold)) : null,
     model: typeof source.model === 'string' && source.model ? source.model : model,
-    updatedAt: Date.now()
+    updatedAt: Date.now(),
+    // v2.71：图片/分块元数据（只存统计，不存 base64）。
+    imageCount: Number.isFinite(source.imageCount) ? Math.max(0, Math.trunc(source.imageCount)) : 0,
+    chunks: Number.isFinite(source.chunks) ? Math.max(1, Math.trunc(source.chunks)) : 1,
+    contextPdf:
+      source.contextPdf && typeof source.contextPdf === 'object'
+        ? {
+            filename: source.contextPdf.filename || 'conversation-context.pdf',
+            pages: Number.isFinite(source.contextPdf.pages) ? source.contextPdf.pages : null,
+            bytes: Number.isFinite(source.contextPdf.bytes) ? source.contextPdf.bytes : null,
+            imageCount: Number.isFinite(source.contextPdf.imageCount) ? source.contextPdf.imageCount : null
+          }
+        : null
   };
 }
 
@@ -326,7 +412,9 @@ export async function summarizeConversation(ctx, params = {}) {
     savedChars = 0,
     tokenThreshold = null,
     anchorId = null,
-    baseCompactionId = null
+    baseCompactionId = null,
+    // v2.71：累计覆盖数（含此前已压缩的消息），由调用方在重复压缩时提供。
+    coveredMessageCount: coveredMessageCountOverride = null
   } = params;
   if (!Array.isArray(history) || history.length === 0) {
     throw new OpenAIError('nothing to summarize', {
@@ -336,11 +424,42 @@ export async function summarizeConversation(ctx, params = {}) {
     });
   }
   const request = {
-    messages: history.map((message) => ({ role: message.role, content: message.content })),
+    // v2.71：保留图片，含图历史不能降级成纯文本摘要（原生 /summarize 看不到图片）。
+    messages: history.map((message) => ({
+      role: message.role,
+      content: message.content,
+      ...(Array.isArray(message.images) && message.images.length ? { images: message.images } : {})
+    })),
     model: model || undefined,
     maxSummaryChars,
     systemPrompt: systemPrompt || undefined,
-    previousSummary: previousSummary || undefined
+    previousSummary: previousSummary || undefined,
+    // v2.71：含图时由 duck 层回调渲染完整历史 PDF（含真实图片），再作为 file part 发送。
+    renderHistoryPdf: async ({ messages: pdfMessages, imageCount }) => {
+      const pdf = await createContextPdf({
+        messages: pdfMessages,
+        maxPages: 15,
+        title: 'DuckAI compaction summary',
+        strictImages: true
+      });
+      return {
+        files: [
+          {
+            b64: pdf.buffer.toString('base64'),
+            mimeType: 'application/pdf',
+            filename: 'conversation-context.pdf'
+          }
+        ],
+        contextPdf: {
+          filename: 'conversation-context.pdf',
+          pages: pdf.pages,
+          bytes: pdf.buffer.length,
+          textChars: pdf.textChars,
+          imageCount: pdf.imageCount,
+          requestedImages: imageCount
+        }
+      };
+    }
   };
   const run = async (runtime) => {
     const client = runtime?.client || ctx.duck;
@@ -357,7 +476,53 @@ export async function summarizeConversation(ctx, params = {}) {
       hint: 'duck-protocol summarizeMessages 未就绪；已回退为裁剪'
     });
   };
-  const raw = await ctx.callUpstream(run, { model: model || undefined });
+  let raw;
+  try {
+    raw = await ctx.callUpstream(run, { model: model || undefined });
+  } catch (error) {
+    // v2.71：含图摘要的 PDF 失败必须显式上报，绝不静默降级成无图摘要。
+    if (error?.code === 'summary_image_incomplete') {
+      throw new OpenAIError(error.message || 'image summary incomplete', {
+        status: 502,
+        type: 'upstream_error',
+        code: 'summary_image_incomplete',
+        detail: error.detail || null
+      });
+    }
+    if (error?.detail?.reason === 'font_missing') {
+      throw new OpenAIError(error.message || 'context PDF rendering failed', {
+        status: 502,
+        type: 'upstream_error',
+        code: 'summary_pdf_render_failed',
+        detail: error.detail || null
+      });
+    }
+    if (error?.code === 'summary_input_too_large') {
+      throw new OpenAIError(error.message || 'summary input too large', {
+        status: 413,
+        type: 'invalid_request_error',
+        code: 'summary_input_too_large',
+        detail: error.detail || null
+      });
+    }
+    if (error?.code === 'summary_pdf_capacity_exceeded') {
+      throw new OpenAIError(error.message || 'summary PDF exceeds page limit', {
+        status: 413,
+        type: 'invalid_request_error',
+        code: 'summary_pdf_capacity_exceeded',
+        detail: error.detail || null
+      });
+    }
+    if (error?.code === 'context_pdf_capacity_exceeded') {
+      throw new OpenAIError('图片摘要需要把完整历史与图片放进一个 PDF，但超过 15 页上限', {
+        status: 413,
+        type: 'invalid_request_error',
+        code: 'summary_pdf_capacity_exceeded',
+        detail: error.detail || null
+      });
+    }
+    throw error;
+  }
   const source = isPlainObject(raw) ? raw : {};
   const text =
     typeof source.text === 'string'
@@ -372,19 +537,34 @@ export async function summarizeConversation(ctx, params = {}) {
       code: 'empty_summary'
     });
   }
-  const coveredMessageCount = Number.isFinite(source.coveredMessageCount)
-    ? source.coveredMessageCount
-    : history.length;
+  const coveredMessageCount = Number.isFinite(coveredMessageCountOverride)
+    ? Math.max(0, Math.trunc(coveredMessageCountOverride))
+    : Number.isFinite(source.coveredMessageCount)
+      ? source.coveredMessageCount
+      : history.length;
+  // v2.71：chat 回退没有权威 pair 数时必须按实际覆盖消息计算，不能让 null 落成 0，
+  // 否则下一次触发会误以为什么都没压缩。native 返回的 pair 数仍然是权威值。
+  const chatCoveredPairCount = (() => {
+    const counted = Array.isArray(history) ? history.reduce((total, message) => {
+      const status = message?.meta?.status ?? message?.status;
+      return total + (message?.role === 'assistant' && (status === undefined ? 'active' : status) === 'active' ? 1 : 0);
+    }, 0) : 0;
+    return counted;
+  })();
   return normalizeSummary(
     {
       ...source,
       text,
       coveredMessageCount,
+      coveredPairCount: Number.isFinite(source.coveredPairCount) ? source.coveredPairCount : chatCoveredPairCount,
       trigger,
       savedChars,
       tokenThreshold,
       anchorId,
       baseCompactionId,
+      imageCount: Number.isFinite(source.imageCount) ? source.imageCount : 0,
+      chunks: Number.isFinite(source.chunks) ? source.chunks : 1,
+      contextPdf: source.contextPdf ?? null,
       model: source.model || model
     },
     { model, coveredMessageCount, previous: previousSummary }
@@ -618,6 +798,8 @@ export async function handleCompact(req, res, ctx) {
 export default {
   getCompactConfig,
   splitForCompact,
+  planCompactionSplit,
+  assertCompactionFallbackAllowed,
   shouldCompactConversation,
   buildCompactedSystemPrompt,
   normalizeSummary,

@@ -243,6 +243,46 @@ curl http://127.0.0.1:8787/v1/compact \
 
 验证：对真实上游实测返回 200，摘要内容正确（2026-11-02）。
 
+### v2.71 增补：含图历史、长历史与重复压缩
+
+- **含图历史**：`messages[].images[]` 会一并参与摘要（不再丢弃）。duck.ai 原生 `/summarize` 只接受
+  `{role,text}`，无法看到图片，因此含图时强制走 chat 摘要，并把完整历史（文本 + 原图）渲染成
+  `conversation-context.pdf` 作为 `files` 附件发送；`summary.imageCount` 回显图片数，`summary.fallbackReason`
+  为 `multimodal_history`。PDF 超过 15 页 → **413 `summary_pdf_capacity_exceeded`**；某张图无法解码/嵌入 →
+  **502 `summary_image_incomplete`**。两者都不会落库，也不会替换既有摘要。
+- **长历史**：输入超出预算时按**真实序列化长度**分块滚动合并（`summary.chunks` 为实际轮数），不再保留尾部截断；
+  每块发送前校验长度不超过 `inputCharsLimit`。单条消息本身超预算或既有摘要装不进滚动预算 →
+  **413 `summary_input_too_large`**（`retriable:false`）。分块只避免输入被截尾，摘要本身仍受
+  `max_summary_chars` 限制，不保证语义无损。
+- **图片格式**：摘要 PDF 仅能嵌入 PNG/JPEG；WebP 在普通聊天可用，但在摘要路径上显式返回
+  **502 `summary_image_incomplete`**，不会静默跳过。渲染环境问题（如缺 CJK 字体）返回
+  **502 `summary_pdf_render_failed`**，不误报为容量超限。
+- **重复压缩**：`covered_message_count` 为**累计覆盖数**（含此前已压缩的消息），单调递增；第二次压缩只摘要
+  上次保留的尾部，客户端拿到的 `kept_messages` 也只剩尚未摘要的部分。
+  覆盖边界失效（消息被截断到覆盖范围内、`covered_message_count` 大于当前消息数、锚点丢失）时，
+  旧摘要视为不可用并从 0 重建，不会 clamp 后假装已全部覆盖。
+- **自动路径**：上述严格错误（含图不完整、PDF 超页、输入超预算、渲染失败）不会被普通聊天的
+  “回退裁剪”吞掉；只有普通上游失败才继续旧回退。
+- **摘要元数据**：`/v1/compact` 的响应字段仍为 snake_case，且本版**不**新增图片字段——
+  `summary` 仍只有 `text`/`version`/`covered_message_count`/`covered_pair_count`/`trigger`/`saved_chars`/`model`/`anchor_id`。
+  图片与分块统计只存在于**管理后台会话摘要对象**（camelCase，见下），`/v1/compact` 不对外暴露。
+
+```json
+"summary": {
+  "text": "…",
+  "version": 3,
+  "covered_message_count": 12,
+  "covered_pair_count": 6,
+  "trigger": "client",
+  "saved_chars": 187,
+  "model": "gpt-6-luna",
+  "anchor_id": null
+}
+```
+
+管理后台会话摘要（`GET /admin/api/test/sessions/:id` 的 `session.summary`）为 camelCase，
+额外带 `imageCount` / `chunks` / `contextPdf:{filename,pages,bytes,imageCount}`（PDF 只存元数据，不含 base64）。
+
 ### 409 错误示例
 
 ```json
@@ -1055,8 +1095,11 @@ v2 管理后台是 **React + shadcn 控制台**（源码 `webapp/`，`npm run bu
     `summary` 增加 `savedChars`（节省字符）；
     `PATCH /admin/api/test/sessions/:id/summary` body `{text}`（或 `{summary}`）更新摘要 → `{ok, session, summary}`；
     `DELETE /admin/api/test/sessions/:id/summary` 清除压缩恢复完整消息 → `{ok, session, summary:null}`。
-    会话页在消息流顶部渲染可折叠卡片「上下文摘要 · 覆盖 N 条消息 / 节省 X 字符」（默认折叠，展开可复制/编辑/清除压缩），
+    会话页渲染可折叠摘要卡片「上下文摘要 · 覆盖 N 条消息 / 节省 X 字符」（默认折叠，展开可复制/编辑/清除压缩），
     头部徽章点击联动展开并滚动高亮。
+    **v2.71（BREAKING）**：连接测试 `#/chat` 的摘要卡固定渲染在**历史消息末尾**、流式草稿之前，
+    `anchorIndex` 仅作为覆盖范围元数据保留，不再用于定位；会话历史 `#/history` 仍按原始消息展示。
+    会话列表的长 `session id` 改为完整展示、可换行（`break-all`），不再撑破侧栏。
 
 ---
 

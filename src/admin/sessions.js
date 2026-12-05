@@ -95,6 +95,24 @@ function normalizeSessionSummary(raw) {
     savedChars: Number.isFinite(raw.savedChars) ? Math.max(0, Math.trunc(raw.savedChars)) : 0,
     tokenThreshold: Number.isFinite(raw.tokenThreshold) ? Math.max(0, Math.trunc(raw.tokenThreshold)) : null,
     model: typeof raw.model === 'string' && raw.model ? raw.model : null,
+    // v2.71：图片/分块/PDF 元数据必须随摘要落库，否则前端与后续压缩轮次看不到
+    // “这次摘要覆盖了多少张图 / 是否经过 PDF”。只保留统计，绝不保存 PDF base64。
+    imageCount: Number.isFinite(raw.imageCount) ? Math.max(0, Math.trunc(raw.imageCount)) : 0,
+    chunks: Number.isFinite(raw.chunks) ? Math.max(1, Math.trunc(raw.chunks)) : 1,
+    contextPdf:
+      raw.contextPdf && typeof raw.contextPdf === 'object' && !Array.isArray(raw.contextPdf)
+        ? {
+            filename:
+              typeof raw.contextPdf.filename === 'string' && raw.contextPdf.filename
+                ? raw.contextPdf.filename
+                : 'conversation-context.pdf',
+            pages: Number.isFinite(raw.contextPdf.pages) ? Math.max(0, Math.trunc(raw.contextPdf.pages)) : null,
+            bytes: Number.isFinite(raw.contextPdf.bytes) ? Math.max(0, Math.trunc(raw.contextPdf.bytes)) : null,
+            imageCount: Number.isFinite(raw.contextPdf.imageCount)
+              ? Math.max(0, Math.trunc(raw.contextPdf.imageCount))
+              : null
+          }
+        : null,
     updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now()
   };
 }
@@ -409,6 +427,25 @@ export function createSessionsStore(options = {}) {
       }
       if (userIndex === -1) return { ok: false, reason: 'no_previous_user' };
       const userMessage = session.messages[userIndex];
+      // v2.71：重试会截断会话。若截断位置落在摘要覆盖范围内，旧摘要的覆盖边界不再成立，
+      // 必须同步清除，否则 coveredMessageCount 会把现存消息误判成“已压缩”。
+      // 有 anchor 时按 anchor 是否仍保留判断；没有 anchor 的旧摘要无法证明仍然有效，保守清除。
+      if (session.summary) {
+        const anchorId = session.summary.anchorMessageId || session.summary.anchorId || null;
+        const anchorIndex = anchorId
+          ? session.messages.findIndex((message) => message.id === anchorId)
+          : -1;
+        const stillValid =
+          anchorIndex >= 0 &&
+          anchorIndex <= userIndex &&
+          Number.isFinite(session.summary.coveredMessageCount) &&
+          session.summary.coveredMessageCount <= userIndex + 1;
+        if (!stillValid) {
+          session.summary = null;
+          session.pendingCompaction = null;
+          session.summaryInvalid = false;
+        }
+      }
       session.messages = session.messages.slice(0, userIndex + 1);
       session.updatedAt = Date.now();
       scheduleSave();

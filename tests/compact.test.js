@@ -180,11 +180,41 @@ test('summarizeMessages：失败映射（DuckError 原样 / 普通 Error → sum
   );
 });
 
-test('summarizeMessages：超长输入截断标记；maxSummaryChars 硬截断；signal 透传', async () => {
-  const longMessages = [{ role: 'user', content: 'x'.repeat(50000) }];
-  const truncClient = fakeClient({ text: '- 摘要' });
-  await summarizeMessages(truncClient, longMessages, { inputCharsLimit: 1000 });
-  assert.match(truncClient.calls[0].messages[0].content, /\[\.\.\.earlier conversation truncated\.\.\.\]/, '超预算应截断并加标记');
+test('summarizeMessages：超长输入按完整消息分块，不再静默截断；maxSummaryChars 硬截断；signal 透传', async () => {
+  // 多块长文本：早期与尾部内容必须都进入摘要请求，且按顺序滚动合并。
+  const longMessages = [
+    { role: 'user', content: `起点标记-A ${'x'.repeat(800)}` },
+    { role: 'assistant', content: `回复标记-B ${'y'.repeat(800)}` },
+    { role: 'user', content: `中段标记-C ${'z'.repeat(800)}` },
+    { role: 'assistant', content: `尾部标记-D ${'w'.repeat(800)}` }
+  ];
+  const chunkClient = fakeClient({ text: '- 分块摘要' });
+  const chunkResult = await summarizeMessages(chunkClient, longMessages, { inputCharsLimit: 3000 });
+  assert.ok(chunkClient.calls.length > 1, `应分多块请求（实际 ${chunkClient.calls.length}）`);
+  assert.ok(chunkResult.chunks > 1, 'chunks 应记录分块数');
+  const joined = chunkClient.calls.map((call) => call.messages[0].content).join('\n');
+  for (const marker of ['起点标记-A', '回复标记-B', '中段标记-C', '尾部标记-D']) {
+    assert.ok(joined.includes(marker), `${marker} 必须出现在摘要输入中`);
+  }
+  assert.ok(
+    !joined.includes('earlier conversation truncated'),
+    '不得再出现静默截断标记'
+  );
+  // 第二块起应将上一轮摘要作为 previousSummary 合并输入。
+  assert.match(chunkClient.calls[1].messages[0].content, /Existing summary/, '后续块应带上滚动摘要');
+
+  // 单条消息本身超预算：明确报错，不截断。
+  await assert.rejects(
+    () => summarizeMessages(fakeClient({ text: '- 摘要' }), [{ role: 'user', content: 'q'.repeat(50000) }], {
+      inputCharsLimit: 1000
+    }),
+    (error) => {
+      assert.ok(error instanceof DuckError);
+      assert.equal(error.code, 'summary_input_too_large');
+      assert.equal(error.status, 413);
+      return true;
+    }
+  );
 
   const controller = new AbortController();
   const signalClient = fakeClient({ text: 'y'.repeat(5000) });
@@ -192,6 +222,128 @@ test('summarizeMessages：超长输入截断标记；maxSummaryChars 硬截断�
   assert.equal(signalClient.calls[0].signal, controller.signal, 'signal 应透传');
   assert.ok(result.text.length <= 200, `maxSummaryChars 应硬截断（实际 ${result.text.length}）`);
   assert.equal(result.outputChars, result.text.length);
+});
+
+test('summarizeMessages：分块时每一块的真实请求长度都不得超过 inputCharsLimit', async () => {
+  // 旧实现只按 content.length + 12 估算，会真实超出 limit（审查实测 1247 > 1200）。
+  for (const limit of [1200, 2000, 3000]) {
+    const messages = [];
+    for (let index = 0; index < 8; index += 1) {
+      messages.push({ role: index % 2 === 0 ? 'user' : 'assistant', content: `第 ${index} 段 ${'内容'.repeat(120)}` });
+    }
+    const client = fakeClient({ text: '- 滚动摘要' });
+    const summarized = await summarizeMessages(client, messages, { inputCharsLimit: limit, maxSummaryChars: 400 });
+    assert.ok(client.calls.length >= 1);
+    for (const call of client.calls) {
+      const length = call.messages[0].content.length;
+      assert.ok(length <= limit, `最终请求长度 ${length} 超过 limit ${limit}`);
+    }
+    // 所有消息都必须进入某个块（不静默截尾）。
+    const joined = client.calls.map((call) => call.messages[0].content).join('\n');
+    for (let index = 0; index < messages.length; index += 1) {
+      assert.ok(joined.includes(`第 ${index} 段`), `第 ${index} 段必须被摘要`);
+    }
+    assert.ok(summarized.chunks >= 1);
+  }
+});
+
+test('summarizeMessages：既有摘要过大无法与正文同时装入 → 413，不静默截短既有摘要', async () => {
+  const client = fakeClient({ text: '- 新摘要' });
+  await assert.rejects(
+    () => summarizeMessages(client, [
+      { role: 'user', content: 'a'.repeat(400) },
+      { role: 'assistant', content: 'b'.repeat(400) },
+      { role: 'user', content: 'c'.repeat(400) }
+    ], {
+      inputCharsLimit: 1200,
+      maxSummaryChars: 400,
+      previousSummary: 'P'.repeat(1000)
+    }),
+    (error) => {
+      assert.ok(error instanceof DuckError);
+      assert.equal(error.code, 'summary_input_too_large');
+      assert.equal(error.status, 413);
+      assert.equal(client.calls.length, 0, '不得发出超限请求');
+      return true;
+    }
+  );
+});
+
+/** 最小 PNG（1x1，真实可解码，供 PDF 嵌入校验使用）。 */
+const PNG_1X1_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==';
+
+/* ------------------------------------------------------------------ */
+/* 含图摘要（v2.71）                                                    */
+/* ------------------------------------------------------------------ */
+
+test('含图历史：跳过原生摘要，经 PDF 携带完整图文与 previousSummary 合并', async () => {
+  const calls = [];
+  const nativeCalls = [];
+  const pdfCalls = [];
+  const client = {
+    defaultModel: 'gpt-5.4-mini',
+    async chat(params) {
+      calls.push(params);
+      return { cleanContent: '- 含图摘要', model: 'gpt-5.4-mini' };
+    },
+    async summarizeNative(params) {
+      nativeCalls.push(params);
+      return { text: '不应调用', version: 1 };
+    }
+  };
+  const messages = [
+    { role: 'user', content: '看这张图', images: [{ b64: PNG_1X1_B64, format: 'png' }] },
+    { role: 'assistant', content: '收到图片' },
+    { role: 'user', content: '只有图没有文字', images: [{ b64: PNG_1X1_B64, format: 'png' }] }
+  ];
+  const result = await summarizeMessages(client, messages, {
+    previousSummary: '旧摘要：用户在做发票核对',
+    renderHistoryPdf: async ({ messages: pdfMessages }) => {
+      pdfCalls.push(pdfMessages);
+      return {
+        files: [{ b64: 'JVBERi0xLjQ=', mimeType: 'application/pdf', filename: 'conversation-context.pdf' }],
+        contextPdf: { filename: 'conversation-context.pdf', pages: 2, bytes: 8, imageCount: 2 }
+      };
+    }
+  });
+  assert.equal(nativeCalls.length, 0, '含图历史不得调用原生摘要');
+  assert.equal(pdfCalls.length, 1, '应渲染一次完整历史 PDF');
+  assert.equal(pdfCalls[0].length, 3, 'image-only 消息也必须进入 PDF 输入');
+  assert.ok(
+    pdfCalls[0].some((message) => Array.isArray(message.images) && message.images.length > 0),
+    'PDF 输入必须保留原始图片'
+  );
+  assert.equal(calls.length, 1, '应走一次聊天摘要');
+  const sent = calls[0].messages[0];
+  assert.ok(Array.isArray(sent.files) && sent.files[0].mimeType === 'application/pdf', '必须附带 PDF file part');
+  assert.match(sent.content, /Existing summary/, '含图摘要必须合并既有摘要');
+  assert.match(sent.content, /what each image actually shows/i, '指令必须要求描述图片视觉内容');
+  assert.equal(result.native, false);
+  assert.equal(result.fallbackReason, 'multimodal_history');
+  assert.equal(result.imageCount, 2);
+  assert.equal(result.text, '- 含图摘要');
+});
+
+test('含图历史：缺少 PDF 渲染器或渲染失败时明确报错，不降级成纯文本摘要', async () => {
+  const client = {
+    defaultModel: 'gpt-5.4-mini',
+    async chat() {
+      throw new Error('不应发送无图摘要请求');
+    }
+  };
+  const messages = [{ role: 'user', content: '图片', images: [{ b64: PNG_1X1_B64, format: 'png' }] }];
+  await assert.rejects(
+    () => summarizeMessages(client, messages),
+    (error) => error instanceof DuckError && error.code === 'summary_image_renderer_unavailable'
+  );
+  await assert.rejects(
+    () =>
+      summarizeMessages(client, messages, {
+        renderHistoryPdf: async () => ({ files: [], contextPdf: null })
+      }),
+    (error) => error instanceof DuckError && error.code === 'summary_image_incomplete'
+  );
 });
 
 /* ------------------------------------------------------------------ */

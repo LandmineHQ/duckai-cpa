@@ -1754,3 +1754,118 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 #### 审查覆盖不到的（未覆盖，不声称已验证）
 
 - **e2e 身份池用例的边界**：它证明「真实 server + 真实 IdentityPool 下，`/v1/tools/search` 会拿到池内身份并走该身份的队列」。它不证明并发场景下的 `rps=1` 节流时序（单请求无法观察排队），也不覆盖 `paidModel=true` 时 `_candidates(true)` 挑订阅身份的完整链路（离线环境没有 subscribed 身份）。
+---
+
+## 2.70 v2.71 连接测试：侧栏溢出与图文压缩（2026-12-05）
+
+> 本节对应 `origin/main` 的连接测试与压缩修复；与上一节 Search/Fetch 是同一版本下并行开发的两组改动，合入时统一重编号以避免重复。
+
+**用户诉求（原文要点）**：playground「连接测试」实测发现两个问题——
+> （1）左侧会话预览列表超出侧栏，显示不完整；
+> （2）右侧「压缩会话」点击后，上下文摘要没放在会话最底部而出现在会话中央，且压缩内容不完整、跳过了图片。
+> 要求先检查分析原因，再计划修复。
+
+### 2.70.1 根因
+
+| # | 现象 | 根因 | 性质 |
+| --- | --- | --- | --- |
+| 1 | 会话列表超出侧栏被裁切 | Radix `ScrollArea` 的 Viewport 内部还有一层 **Content**，其内联样式为 `display: table; min-width: 100%`（用于测量 scrollWidth）。table 布局按内容撑开宽度；会话卡片的 `session id` 是连续长字符串（`sess_` + 24 hex），无换行点时把内容宽度撑到侧栏之外，溢出部分被 Root 的 `overflow-hidden` 裁掉 | 前端布局缺陷 |
+| 2 | 摘要卡出现在会话中央 | 前端按 `summary.anchorIndex`（= `coveredMessageCount`）把摘要卡插在「被覆盖历史之后、保留消息之前」。手动压缩固定保留最近 `keepRecentMessages`（默认 6）条，因此摘要必然落在中部。这是 v2.19 的既定设计，不是渲染错误，但与「已压缩的历史在末尾汇总」的阅读预期相反 | 设计取舍需改 |
+| 3 | 压缩跳过图片（通道丢失） | 两级丢弃：`src/openai/compact.js` 的 `summarizeConversation` 只把消息映射成 `{role, content}`；`src/duck/compact.js` 的 `summarizableMessages` 只保留文本，纯图片消息被过滤。且 duck.ai 原生 `POST /duckchat/v1/summarize` 的 `newMessages[]` 只接受 `{role,text}`，**结构上无法携带图片** | 后端缺陷 + 上游能力限制 |
+| 4 | 压缩内容不完整（长历史） | chat 回退路径的 `fitTranscript` 把超预算转写文本裁成「只保留尾部」，早期历史被静默丢弃，仅留一行 `[...earlier conversation truncated...]` | 后端缺陷 |
+| 5 | 重复压缩重复摘要旧历史 | 每次手动压缩都从会话起点重新 `splitForCompact`，`coveredMessageCount` 被覆盖为本轮条数；第二次压缩会把已压缩前缀再摘要一遍，下一轮 chat 也会重发该前缀 | 后端缺陷 |
+
+### 2.70.2 修复
+
+| 层 | 文件 | 改动 |
+| --- | --- | --- |
+| 前端布局 | `webapp/src/components/ui/scroll-area.tsx` | 新增 `viewportClassName` 参数：Radix 的 `display:table` 在 **Viewport 的子级 Content** 上（不在 Viewport 本身），原先把 `[&>div]:!block` 写在 ScrollArea 根节点上只命中 Viewport，规则实际未生效（真实浏览器实测卡片仍 306.7px > 容器 255px）。新增参数后可把规则精确下钻到 Content |
+| 前端布局 | `webapp/src/app/pages/playground.tsx` | `SessionsPanel` 根节点与列表容器加 `w-full min-w-0 overflow-hidden`；ScrollArea 传 `viewportClassName="[&>div]:!block"`；标题行补 `min-w-0`；**session id 改为独立块级行**（`mt-0.5 block w-full min-w-0 max-w-full break-all`），与「模型 · N 条 · 时间」分行显示；元信息行 `min-w-0`，`·`/条数/时间 `shrink-0` |
+| 前端位置 | 同上 | 删除 `summaryAnchorIndex` 的三处插入分支，改为 `showSummaryCard` 固定渲染在 `messages.map` 之后、流式 `draft` 之前；移除 `Fragment` 导入 |
+| 前端类型 | `webapp/src/app/lib/types.ts` | `SessionSummaryInfo` 补 `anchorIndex` / `anchorMessageId` / `trigger` / `imageCount` / `chunks` |
+| 协议层 | `src/duck/compact.js` | `summarizableMessages` 保留 `images` 与 image-only 消息；新增 `countMessageImages`；`serializeMessages` 追加 `[图片 xN]`；删除 `fitTranscript`，新增 `chunkMessages`（按完整消息切块，单条超预算抛 413 `summary_input_too_large`）；含图强制跳过原生（`fallbackReason: 'multimodal_history'`）；`summarizeWithChat` 双路径（含图 → `renderHistoryPdf` 单次 chat 带 files；纯文本 → 分块滚动合并） |
+| PDF 严格模式 | `src/openai/context-pdf.js` | 新增 `strictImages`：图片解码失败 / 格式不受支持 / 嵌入抛错 / 嵌入数与计划不一致 → 抛 `summary_image_incomplete`；修正 `PdfCapacityError` 硬编码覆盖 `detail.code` 的缺陷 |
+| OpenAI 层 | `src/openai/compact.js` | `summarizeConversation` 保留 `images`、注入 `renderHistoryPdf`（`strictImages:true`，≤15 页）、支持 `coveredMessageCount` 累计；错误映射 502 `summary_image_incomplete` / 413 `summary_pdf_capacity_exceeded`；`normalizeSummary` 透传 `imageCount` / `chunks` / `contextPdf`（只存元数据） |
+| 持久化 | `src/admin/sessions.js` | `normalizeSessionSummary` 透传 `imageCount` / `chunks` / `contextPdf`（**集成测试抓出的缺陷**：此前只加在 OpenAI 层，落库时被丢弃） |
+| 管理路由 | `src/admin/routes/sessions.js` | 压缩切分改用 `src/openai/compact.js` 的共享 `planCompactionSplit`（区分 `history` / `recent` / `uncovered`，并携带消息 id）；已有可用摘要时发送 `摘要 + 全部 uncovered`，只有本轮新摘要成功后才发送 `recent`；`handleSessionSummary` 保留新元数据与 `contextPdf` |
+| 审查补强 | `src/openai/compact.js` / `src/admin/sessions.js` / `src/openai/chat.js` | 覆盖边界失效（`covered > length`、锚点丢失、重试截断）时摘要标记不可用并从 0 重建；`prepareRetry` 同步清摘要；自动压缩与 `/v1` catch 通过 `assertCompactionFallbackAllowed` 重抛严格错误 |
+
+契约与错误码详见 [COMPACT.md](COMPACT.md) §7。
+
+### 2.70.3 实测结果
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 协议层摘要（含图 PDF、缺渲染器、渲染失败、分块不截断、真实预算、单条/既有摘要超预算 413） | `node --test --test-isolation=none tests/compact.test.js tests/compact-semantics.test.js` | **26 / 26 PASS** |
+| 会话压缩（含图透传、累计覆盖、下一轮不重发旧前缀） | `node --test --test-isolation=none tests/compact-session.test.js` | **8 / 8 PASS** |
+| 压缩边界（uncovered 不丢、retry 失效、covered>len、不重复摘要、自动严格图片错误、PATCH 保留 PDF） | `node --test --test-isolation=none tests/compact-bounds.test.js` | **8 / 8 PASS** |
+| 管理后台 → 真实 `src/duck/compact.js` → 真实 PDF 集成链路 | `node --test --test-isolation=none tests/compact-images-http.test.js` | **2 / 2 PASS** |
+| 真实上游脚本判定纯函数（离线，无网络） | `node --test --test-isolation=none tests/live-image-pdf-verdict.test.js` | **9 / 9 PASS** |
+| 前端摘要卡位置与 session id 换行 | `node --test --test-isolation=none tests/web-compact.test.js tests/web-compact-v212.test.js` | **5 / 5 PASS** |
+| 构建产物 | `npm run build:web` | 成功（`web/assets/index-D7a3aI_S.js`） |
+| 构建契约 | `node scripts/build-check.mjs` | **16 passed, 0 failed** |
+| 全量 | `npm test` | **647 / 647 PASS，fail 0**（duration 309.7 s） |
+
+集成测试实际取到的证据（`tests/compact-images-http.test.js`）：
+
+- `summary.coveredMessageCount === 8`（`keepRecentMessages: 2`，共 10 条）；
+- `summary.imageCount === 1`、`summary.chunks === 1`；
+- `summary.contextPdf = { filename: 'conversation-context.pdf', pages ≥ 1, bytes > 0, imageCount: 1 }`；
+- 摘要 chat 请求的最后一个 message 带 `files[0]`，`mimeType === 'application/pdf'`、`filename === 'conversation-context.pdf'`，base64 解码后前 4 字节为 `%PDF`；
+- 落库摘要的 JSON 中不含 PDF base64（`JVBERi` 前缀）；
+- WebP 图片（存储层接受、pdf-lib 无法嵌入）→ HTTP **502 `summary_image_incomplete`**，且 `session.summary` 保持 `null`，证明失败不落库、不降级成无图摘要。
+
+### 2.70.4 视觉验收（离线 mock 网关）
+
+用 `tests/helpers/test-server.js` 的 `startTestServer`（真实 `src/http/server.js` + `MockDuckClient` + 临时 dataDir）启动本地网关，
+用本机 Chrome（headless + CDP，`Page.captureScreenshot` + `Runtime.evaluate`）打开 `#/chat`，
+会话含 10 条消息与 1 张图，已手动压缩（覆盖 8 条）。全程离线，未访问真实 `duck.ai`。
+
+实测数值（1440×900 与 1024×900 两次结果一致）：
+
+| 指标 | 实测值 |
+| --- | --- |
+| 侧栏宽度 `aside` | 240 px |
+| 列表 Radix Viewport | 255 × 721.5 px |
+| Content `display` / `min-width` | `block` / `100%`（覆盖生效） |
+| Content `scrollWidth` / `clientWidth` | 255 / 255 → **无横向溢出** |
+| 会话卡片 | `x 248, w 239, right 487` → 完全在容器内 |
+| 元信息行 | `y 223.5 → bottom 238.5`，文本 `gpt-5.4-mini·10 条16 分钟前` |
+| session id | `y 240.5`（低于元信息行 bottom 238.5，确认已换行），`w 217, right 476`（不越出卡片），`display: block`，文本完整 `sess_99bbbd5d14440a9839841e5f`（未截断） |
+| 摘要卡前一个兄弟节点 | `DIV.group flex items-start gap-3.5 py-1`，文本含「你好，世界！」→ 摘要卡紧跟在最后一条历史消息之后 |
+| 摘要卡展开后文本 | `上下文摘要 · 覆盖 8 条消息 / 节省 6 字符收起摘要- 摘要：…复制摘要编辑摘要清除压缩` |
+
+| 检查项 | 结果 |
+| --- | --- |
+| 桌面视口（1440×900）：长 session id 独立成行、完整可读、列表无横向溢出 | **PASS** — `docs/screenshots/v271-sidebar-desktop.png` |
+| 中宽视口（1024×900）：侧栏可见时同样无溢出 | **PASS** — `docs/screenshots/v271-sidebar-narrow.png` |
+| 摘要卡位于最后一条历史消息之下、输入框之上；展开显示「覆盖 8 条消息」 | **PASS** — `docs/screenshots/v271-summary-card.png` |
+
+> 窄于 `lg` 断点时侧栏是隐藏抽屉（`-translate-x-full`），不参与布局，因此未做 400px 视口断言；
+> `docs/screenshots/v271-sidebar-narrow.png` 为 1024×900。（该目录已在 `.gitignore`，截图仅作本地证据。）
+
+### 2.70.5 未覆盖与未验证
+
+- **全量**：`npm test` → **647 / 647 PASS，fail 0**（duration 309.7 s；基线 626，本次新增 `tests/compact-bounds.test.js` 8 例、`tests/live-image-pdf-verdict.test.js` 9 例、`tests/compact.test.js` +2 例、`tests/web-compact-v212.test.js` +2 例）。
+- **本轮修正的自身误判**：侧栏的首版修复（把 `[&>div]:!block` 写在 ScrollArea 根节点）实际未生效——Radix 的 `display:table` 在 Viewport 的子级 Content 上；仅靠 jsdom 的 `className` 断言无法发现。已改为 `viewportClassName` 精确下钻，并由真实 Chrome 几何量确认（见 §2.70.4）。
+- **上游能否读懂 PDF 里的图片：已验证（2026-12-05，`gpt-6-luna`）。** 方法：用 `pngjs` 生成两张 128×128 纯色 PNG（红、蓝），
+  历史文本中**不出现任何颜色词**，两张图只挂在 `messages[].images[]` 上，经 `createContextPdf({strictImages:true})`
+  渲染成 3 页 PDF（`imageCount=2`）后作为 `files` 发送，要求模型按原顺序只报主色。
+  - 正序（红→蓝）→ 模型回答 `1: red 2: blue`；
+  - **反序对照（蓝→红）→ 模型回答 `1: blue 2: red`**。
+  颜色随图片顺序变化而正确改变，且文本未给任何颜色线索，说明模型确实读取了 PDF 内嵌像素，排除了“套模板/编造”。
+  脚本：`scripts/live-image-pdf-check.mjs`（`--order rb|br`、`--proxy`、`--out`）。
+  证据：`data/tmp/live-image-pdf-check.json`、`data/tmp/live-image-pdf-check-br.json`。
+  > 该脚本在本轮审查后改为**严格 JSON 判定**（`{"colors":[...]}`）+ 明确退出码（PASS=0 / FAIL或INCONCLUSIVE=1 / BLOCKED=2）；
+  > 上面的两次真实调用发生在改版前，原始回答为 `1: red 2: blue` / `1: blue 2: red`，语义结论不变，但不再用旧正则重新判定。
+  > 限制：仅验证了 `gpt-6-luna` + 纯色图 + 3 页 PDF 这一组合；不代表所有模型、复杂图像、超大 PDF 同样成立。
+  > 直连被上游以 **HTTP 451** 拒绝（地区限制），经本地代理 `127.0.0.1:10808` 才成功；这是网络可达性问题，与图片通道无关。
+- **真实部署 page-check 未跑**：工作区无 `data/config.json`（无 adminToken/apiKey）、无运行中的真实网关；
+  本轮改用离线 mock 网关完成 HTTP 与视觉验收，未对真实部署执行 `scripts/page-check.mjs`。
+- 含图摘要**不分块**：单次渲染 ≤15 页，超限返回 413 `summary_pdf_capacity_exceeded`，不做多 PDF 拼接。
+- **摘要 PDF 只支持 PNG/JPEG 嵌入**：WebP 在普通聊天可用，但摘要路径显式 502 `summary_image_incomplete`；本轮未引入 WebP 解码依赖。
+- **摘要是有损的**：`maxSummaryChars` 仍为硬上限；分块只保证输入不被截尾，不保证语义无损；未设置摘要调用总数/内存硬上限。
+- **审查建议未全部采纳**：未重构通用 `ScrollArea` 为 `disableImplicitContentElement` + `Content` 显式 API（现有 `viewportClassName` 已通过真实几何验证）；
+  未为 jsdom 套件新增 CDP/Playwright 浏览器测试（真实 Chrome 几何验收为本轮手工执行，不进 CI）；
+  未将大图片内存峰值做成可配置硬限额。以上均为有意取舍，不是已修复项。
+- 前端摘要卡 UI 只展示「覆盖 N 条消息」与「节省 X 字符」，未展示图片数（本轮未新增 UI）。

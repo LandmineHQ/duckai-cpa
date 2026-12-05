@@ -74,9 +74,11 @@ import {
   resolveManualCompactionEpoch
 } from '../app/session/manual-compaction.js';
 import {
+  assertCompactionFallbackAllowed,
   buildCompactedSystemPrompt,
   evaluateCompactionTrigger,
   getCompactConfig,
+  planCompactionSplit,
   splitForCompact,
   summarizeConversation
 } from './compact.js';
@@ -1198,18 +1200,32 @@ export async function handleChatCompletions(req, res, ctx) {
   if (memoryPlan.reason) ctx.log.memoryPlan = memoryPlan.reason;
   if (!storedConversation && !pdfSpillPlanned && ctx.sessionKey && ctx.chatSummaries) {
     const compactConfig = getCompactConfig(ctx.config);
-    const split = splitForCompact(messages.conversation, compactConfig.keepRecentMessages);
+    let previousSummary = null;
+    try {
+      previousSummary = await ctx.chatSummaries.get(ctx.sessionKey);
+    } catch {
+      previousSummary = null;
+    }
+    // v2.71：覆盖边界失效（conversation 被截断/缩短）时不再注入旧摘要，从头规划。
+    const split = planCompactionSplit(messages.conversation, {
+      keepRecentMessages: compactConfig.keepRecentMessages,
+      summary: previousSummary
+    });
+    const usableSummary = split.summaryUsable ? previousSummary : null;
+    if (usableSummary) {
+      // 热区必须是全部未覆盖消息；只发 recent 会丢掉未覆盖的中间历史。
+      systemPrompt = buildCompactedSystemPrompt(systemPrompt, usableSummary);
+      requestConversation = split.uncovered;
+      compactedInfo = usableSummary;
+      ctx.log.compacted = true;
+      ctx.log.summaryChars = usableSummary.text.length;
+      ctx.log.coveredMessageCount = usableSummary.coveredMessageCount;
+    }
     if (compactConfig.enabled && split.compactable) {
-      let previousSummary = null;
-      try {
-        previousSummary = await ctx.chatSummaries.get(ctx.sessionKey);
-      } catch {
-        previousSummary = null;
-      }
+      // 触发只看未覆盖热区（按消息计），不再用全历史减 coveredPairCount。
       const triggerEval = evaluateCompactionTrigger({
         config: ctx.config,
-        messages: messages.conversation,
-        summary: previousSummary,
+        messages: split.uncovered,
         model: resolved
       });
       if (triggerEval.should) {
@@ -1220,10 +1236,11 @@ export async function handleChatCompletions(req, res, ctx) {
             model: compactConfig.model || resolved.id,
             maxSummaryChars: compactConfig.maxSummaryChars,
             systemPrompt,
-            previousSummary,
+            previousSummary: usableSummary,
             trigger: triggerEval.trigger || 'tokens',
             savedChars: historyChars,
-            anchorId: split.history[split.history.length - 1]?.id || null
+            anchorId: split.history[split.history.length - 1]?.id || null,
+            coveredMessageCount: split.coveredMessageCount
           });
           await ctx.chatSummaries.set(ctx.sessionKey, summary);
           systemPrompt = buildCompactedSystemPrompt(systemPrompt, summary);
@@ -1233,19 +1250,14 @@ export async function handleChatCompletions(req, res, ctx) {
           ctx.log.summaryChars = summary.text.length;
           ctx.log.coveredMessageCount = summary.coveredMessageCount;
         } catch (error) {
+          // 图片/PDF/输入预算等完整性错误必须显式上报，不能被回退裁剪吞掉。
+          assertCompactionFallbackAllowed(error);
           ctx.logger?.warn?.('session compaction failed; falling back to trim', {
             error: error.message,
             code: error.code || null
           });
           ctx.log.compactError = error.message;
         }
-      } else if (previousSummary) {
-        systemPrompt = buildCompactedSystemPrompt(systemPrompt, previousSummary);
-        requestConversation = split.recent;
-        compactedInfo = previousSummary;
-        ctx.log.compacted = true;
-        ctx.log.summaryChars = previousSummary.text.length;
-        ctx.log.coveredMessageCount = previousSummary.coveredMessageCount;
       }
     }
   }

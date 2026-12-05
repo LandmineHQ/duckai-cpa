@@ -57,7 +57,17 @@ function sessionSummary() {
     createdAt: now - 60000,
     updatedAt: now,
     messageCount: 6,
-    summary: { text: SUMMARY_TEXT, version: 1, coveredMessageCount: 3, coveredPairCount: 2, trigger: 'manual', updatedAt: now },
+    // v2.71：故意把 anchor 设在中部（第 1 条之后），验证摘要卡仍固定在消息末尾。
+    summary: {
+      text: SUMMARY_TEXT,
+      version: 1,
+      coveredMessageCount: 3,
+      coveredPairCount: 2,
+      anchorIndex: 1,
+      anchorMessageId: 'm1',
+      trigger: 'manual',
+      updatedAt: now
+    },
     pendingCompaction: null,
     summaryInvalid: false
   };
@@ -69,7 +79,8 @@ function buildFetchMock() {
     summaryPatch: [],
     summaryDelete: 0,
     summaries: SUMMARY_TEXT,
-    pendingCompaction: null
+    pendingCompaction: null,
+    emptyMessages: false
   };
   const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
   const sseFrame = (payload) => `data: ${JSON.stringify(payload)}\n\n`;
@@ -118,7 +129,20 @@ function buildFetchMock() {
     if (pathname === '/overview') return json({ service: {}, queue: {}, stats: {}, models: [], recent: { upstream: [], admin: [] } });
     if (pathname === '/health') return json({ ok: true, upstream: { challengeOk: true } });
     if (pathname === '/test/sessions' && method === 'GET') return json({ items: [currentSession()] });
-    if (pathname === '/test/sessions/sess_a' && method === 'GET') return json({ session: currentSession(), messages: [{ id: 'm1', role: 'user', content: '历史问题' }, { id: 'm2', role: 'assistant', content: '历史回答' }] });
+    if (pathname === '/test/sessions/sess_a' && method === 'GET') {
+      // v2.71：多条历史（4 条）用于验证摘要卡固定排在最后一条历史之后。
+      return json({
+        session: currentSession(),
+        messages: state.emptyMessages
+          ? []
+          : [
+              { id: 'm1', role: 'user', content: '历史问题一' },
+              { id: 'm2', role: 'assistant', content: '历史回答一' },
+              { id: 'm3', role: 'user', content: '历史问题二' },
+              { id: 'm4', role: 'assistant', content: '历史回答二' }
+            ]
+      });
+    }
     if (pathname === '/test/sessions/sess_a' && method === 'PATCH') return json({ session: { ...currentSession(), ...body } });
     if (pathname === '/test/sessions/sess_a/summary' && method === 'PATCH') {
       state.summaryPatch.push(body);
@@ -154,7 +178,7 @@ async function loadBundlePath() {
   return path.join(PROJECT_ROOT, 'web', ref.replace(/^\/admin\//, '').replace(/^\/+/, ''));
 }
 
-async function mountPlayground() {
+async function mountPlayground(options = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://localhost/admin/#/chat',
     runScripts: 'dangerously',
@@ -198,6 +222,7 @@ async function mountPlayground() {
     globalThis.cancelIdleCallback = (id) => clearTimeout(id);
   }
   const mock = buildFetchMock();
+  if (options.emptyMessages) mock.state.emptyMessages = true;
   globalThis.fetch = mock.fetchImpl;
   const bundleUrl = pathToFileURL(await loadBundlePath()).href;
   await import(`${bundleUrl}?qa=${Date.now()}`);
@@ -243,6 +268,31 @@ test('摘要折叠块：默认折叠→展开显示/复制→编辑 PATCH→清�
     env.clickText('会话A');
     await env.waitForTestId('summary-card');
 
+    assert.equal(env.byTestId('summary-card-form-fixed'), null);
+
+    // v2.71：摘要卡唯一，且固定在最后一条历史消息之后（不再插到覆盖边界）。
+    const cards = env.window.document.querySelectorAll('[data-testid="summary-card"]');
+    assert.equal(cards.length, 1, '摘要卡必须唯一');
+    // 最后一条历史气泡是摘要卡之前的最后一个兄弟节点（草稿为独立气泡）。
+    // v2.71：anchorIndex=1（中部）也不得影响位置，前一兄弟必须是 m4（历史回答二）。
+    const previousSibling = cards[0].previousElementSibling;
+    assert.ok(previousSibling, '摘要卡前应有历史消息');
+    assert.ok(
+      (previousSibling.textContent || '').includes('历史回答二'),
+      '摘要卡必须紧跟在最后一条历史消息（m4）之后'
+    );
+    assert.equal(
+      (previousSibling.textContent || '').includes('历史问题二'),
+      false,
+      '不得落在 m3 之后'
+    );
+
+    // 会话 ID 必须独占一行且完整可读（允许换行，不用 truncate 隐式裁切）。
+    const idNode = env.byTestId('session-id-sess_a');
+    assert.ok(idNode, '应渲染完整 session id');
+    assert.match(idNode.className, /\bblock\b/, 'session id 必须是块级元素，独占一行');
+    assert.match(idNode.className, /\bbreak-all\b/, 'session id 必须允许换行，不能横向撑开侧栏');
+
     // 默认折叠：有 toggle，无 body
     const toggle = env.byTestId('summary-card-toggle');
     assert.equal(toggle.getAttribute('aria-expanded'), 'false', '默认应折叠');
@@ -250,12 +300,17 @@ test('摘要折叠块：默认折叠→展开显示/复制→编辑 PATCH→清�
     assert.ok((toggle.textContent || '').includes('展开摘要'));
     assert.match(toggle.textContent || '', /上下文摘要 · 覆盖 3 条消息/);
 
-    // 头部徽章 → 展开折叠块
+    // 头部徽章 → 展开折叠块，并滚动到摘要卡本身（滚动在 80ms 定时器内执行）
     await env.waitForTestId('summary-badge');
+    const card = env.byTestId('summary-card');
+    const scrolled = [];
+    card.scrollIntoView = (...args) => scrolled.push(args);
     env.click(env.byTestId('summary-badge'));
     await env.waitForTestId('summary-card-body');
     assert.equal(env.byTestId('summary-card-toggle').getAttribute('aria-expanded'), 'true');
     assert.equal((env.byTestId('summary-card-text').textContent || '').trim(), SUMMARY_TEXT);
+    await env.waitFor(() => scrolled.length > 0, { label: 'summary card scroll', timeoutMs: 2000 });
+    assert.equal(scrolled[0][0]?.block, 'start', '徽章应把摘要卡滚动到视口顶部');
     assert.ok([...env.window.document.querySelectorAll('button')].some((el) => (el.textContent || '').includes('复制摘要')));
 
     // 编辑 → PATCH /summary
@@ -294,6 +349,47 @@ test('模型压缩能力标识：gpt-6-luna 显示「不支持自动压缩」，
     assert.ok(env.text().includes('支持自动压缩'), '模型中应有支持自动压缩标识（下拉/工具栏）');
     await env.waitForText('会话A');
     env.clickText('会话A');
+    assert.equal(env.errors.length, 0, `控制台不应有报错：\n${env.errors.join('\n')}`);
+  } finally {
+    env.window.close();
+  }
+});
+
+test('摘要非空但消息为空：仍能渲染并展开摘要正文（徽章不得成为无响应按钮）', async () => {
+  const env = await mountPlayground({ emptyMessages: true });
+  try {
+    await env.waitForText('会话A');
+    env.clickText('会话A');
+    await env.waitForTestId('summary-card');
+    assert.equal(env.text().includes('今天有什么可以帮您？'), false, '有摘要时不应退回空会话欢迎页');
+    env.click(env.byTestId('summary-card-toggle'));
+    await env.waitForTestId('summary-card-body');
+    assert.equal((env.byTestId('summary-card-text').textContent || '').trim(), SUMMARY_TEXT);
+  } finally {
+    env.window.close();
+  }
+});
+
+test('会话卡：焦点在 checkbox / 菜单按钮上按 Space/Enter 不得打开会话', async () => {
+  const env = await mountPlayground();
+  try {
+    await env.waitForText('会话A');
+    const checkbox = env.byTestId('session-select-sess_a');
+    assert.ok(checkbox, '应有会话选择框');
+    assert.ok(checkbox.closest('div[role="button"]'), '应有会话卡容器');
+    // 外层卡片的处理器会 preventDefault；子控件的键盘事件绝不能走到那里。
+    // 注：菜单按钮由 Radix DropdownMenuTrigger 自行 preventDefault，无法用该信号判定，
+    // 因此这里以无第三方处理的 checkbox 验证同一 target 守卫。
+    for (const key of [' ', 'Enter']) {
+      const event = new env.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      checkbox.dispatchEvent(event);
+      assert.equal(event.defaultPrevented, false, `checkbox 上的 ${JSON.stringify(key)} 不得被外层卡片处理`);
+    }
+    // 对照：卡片自身获得焦点时，Enter 必须被处理（否则守卫可能把所有事件都挡掉）。
+    const card = checkbox.closest('div[role="button"]');
+    const cardEvent = new env.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    card.dispatchEvent(cardEvent);
+    assert.equal(cardEvent.defaultPrevented, true, '卡片自身按 Enter 仍应打开会话');
     assert.equal(env.errors.length, 0, `控制台不应有报错：\n${env.errors.join('\n')}`);
   } finally {
     env.window.close();
