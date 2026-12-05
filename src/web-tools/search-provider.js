@@ -42,6 +42,17 @@ function webSearchModelIds(config) {
 
 /** 选出实际用于检索的模型；不支持 web_search / 不可用时给出可操作的中文错误。 */
 export function resolveSearchModel(config) {
+  return resolveSearchModelDetails(config).id;
+}
+
+/**
+ * 同 `resolveSearchModel`，但一并返回该模型是否付费。
+ *
+ * `selectIdentity({ paidModel })` 需要这个信息才能选到订阅身份：
+ * `chat.js` 用 `config.duck.allowPaidModels === true && resolved.model.paid` 计算，
+ * Search 若只传 id 就会丢掉 paid，拿 free 身份去跑付费模型。
+ */
+export function resolveSearchModelDetails(config) {
   const configured = config?.webTools?.searchModel || null;
   let resolved;
   try {
@@ -69,7 +80,7 @@ export function resolveSearchModel(config) {
       'model_not_supported'
     );
   }
-  return resolved.id;
+  return { id: resolved.id, paid: resolved.model?.paid === true };
 }
 
 /** 让模型「必须联网检索」，并在末尾输出可解析的摘要 JSON。 */
@@ -169,6 +180,47 @@ function sliceBalancedObject(text, start) {
   return null;
 }
 
+/** 英文月份 → 0-based 月份，用于解析上游 `published`（实测形如 `September 01, 2024`）。 */
+const EN_MONTHS = [
+  'january',
+  'february',
+  'march',
+  'april',
+  'may',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december'
+];
+
+/** 用 UTC 构造并回读校验，防止 `2024-02-31` 被 Date 滚成 3 月 2 日。 */
+function utcDateOnly(year, monthIndex, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(monthIndex) || !Number.isInteger(day)) return null;
+  const date = new Date(Date.UTC(year, monthIndex, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== monthIndex ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return date.toISOString().slice(0, 10);
+}
+
+/**
+ * 把上游 `published` 转成 ISO 日期（`YYYY-MM-DD`），解析不出来返回 `null`。
+ *
+ * **不能对无时区信息的字符串直接用 `new Date()`**：`published` 是日历日期，
+ * `new Date('September 01, 2024')` 会按**本机时区**的午夜解析，再 `toISOString()`
+ * 转 UTC，在 UTC+8 部署上会变成 `2024-08-31`（早一天）。因此这里对 ISO date-only
+ * 与英文长日期一律走 `Date.UTC`，让结果与运行时区无关。
+ *
+ * 带显式时区的时间戳（`Z` / `+08:00`）仍按真实 instant 处理，那是调用方明确表达的
+ * 时刻，转换到 UTC 日期才是正确语义。
+ */
 function toIsoDate(value) {
   if (value === undefined || value === null || value === '') return null;
   if (typeof value === 'number') {
@@ -178,8 +230,31 @@ function toIsoDate(value) {
   }
   const text = String(value).trim();
   if (!text) return null;
-  const date = new Date(text);
-  return Number.isNaN(date.getTime()) ? text.slice(0, 40) : date.toISOString().slice(0, 10);
+
+  // ISO date-only：直接按 UTC 日历日处理（Date 构造函数对 date-only 已是 UTC，这里显式化并加校验）。
+  const isoDay = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (isoDay) {
+    return utcDateOnly(Number(isoDay[1]), Number(isoDay[2]) - 1, Number(isoDay[3]));
+  }
+
+  // 上游实测格式：`September 01, 2024` / `Sep 1, 2024`（缩写只取前三个字母）。
+  const longDay = /^([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/.exec(text);
+  if (longDay) {
+    const name = longDay[1].toLowerCase();
+    const monthIndex = EN_MONTHS.findIndex((month) => month === name || month.slice(0, 3) === name.slice(0, 3));
+    if (monthIndex >= 0) {
+      return utcDateOnly(Number(longDay[3]), monthIndex, Number(longDay[2]));
+    }
+  }
+
+  // 带显式时区的时间戳：按真实 instant 转换（`2024-09-01T23:30:00-04:00` → UTC 次日，是正确的）。
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const date = new Date(text);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
+  }
+
+  // 其余自由文本（如 `Sep 2024 前后`）不是日期：返回 null，不伪装成 `date`。
+  return null;
 }
 
 /** 只接受 http(s) 的 URL；上游偶发返回 javascript:/data: 之类的脏值。 */
@@ -280,8 +355,19 @@ export async function runDuckSearch(ctx, params, deps = {}) {
     throw badRequest('本网关已关闭 web_search（tools.webSearch=false），/v1/tools/search 不可用', 'tools', 'tool_disabled');
   }
 
-  const model = resolveSearchModel(config);
+  const searchModel = resolveSearchModelDetails(config);
+  const model = searchModel.id;
   const prompt = buildSearchPrompt(params);
+
+  // Search 是**无状态**单轮请求，但必须和 chat/responses/compact 一样先选身份：
+  // `ctx.callUpstream` 只在 `ctx.identityRoute?.identityId` 存在时才走 IdentityPool
+  // （见 src/app/http/context.js），否则退化到全局 queue，绕过 per-identity rps=1 与身份绑定。
+  // 不传 sessionKey：该端点明确无会话，不应产生会话粘性或绑定（`X-Session-Id` 不会污染绑定表）。
+  // paidModel 与 `chat.js` 同口径：付费模型且已开启付费时才要求订阅身份，否则会拿 free 身份跑付费模型。
+  if (typeof ctx.selectIdentity === 'function') {
+    const paidModel = config?.duck?.allowPaidModels === true && searchModel.paid === true;
+    await ctx.selectIdentity({ sessionKey: null, paidModel });
+  }
 
   const result = await ctx.callUpstream(
     (runtime) =>
@@ -348,5 +434,6 @@ export default {
   extractSummaries,
   mapSourcesToResults,
   orderSourcesForResults,
-  resolveSearchModel
+  resolveSearchModel,
+  resolveSearchModelDetails
 };

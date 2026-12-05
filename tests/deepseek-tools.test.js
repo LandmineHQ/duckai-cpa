@@ -11,11 +11,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs/promises';
 
-import { withServer, makeConfig, v1Request, request, apiHeaders } from './helpers/test-server.js';
+import { withServer, startTestServer, makeConfig, v1Request, request, apiHeaders } from './helpers/test-server.js';
 import { MockDuckClient } from './helpers/mock-duck.js';
 import { isPrivateAddress } from '../src/web-tools/url-policy.js';
-import { extractSummaries, mapSourcesToResults, orderSourcesForResults } from '../src/web-tools/search-provider.js';
+import { fetchDocument } from '../src/web-tools/fetch-document.js';
+import {
+  extractSummaries,
+  mapSourcesToResults,
+  orderSourcesForResults,
+  resolveSearchModelDetails,
+  runDuckSearch
+} from '../src/web-tools/search-provider.js';
 
 const SOURCES = [
   {
@@ -702,4 +712,260 @@ test('orderSourcesForResults + mapSourcesToResults: summary 不再因截断丢�
     results.map((item) => item.summary),
     ['S5', 'S6']
   );
+});
+
+/* ------------------------------------------------------------------ */
+/* 对抗式代码审查（2026-12-05）补的回归用例                              */
+/* ------------------------------------------------------------------ */
+
+test('url-policy: 6to4 / NAT64 内嵌私网被拦，公网不误拦，文档段边界正确', () => {
+  // 6to4（2002::/16）与 NAT64（64:ff9b::/96）里嵌入的 IPv4 必须解码后复用 IPv4 判定，
+  // 否则 2002:a9fe:a9fe:: 就是通往 169.254.169.254 的绕过入口。
+  for (const address of [
+    '2002:7f00:1::', // 6to4 → 127.0.0.1
+    '2002:a9fe:a9fe::', // 6to4 → 169.254.169.254
+    '2002:0a00:0001::', // 6to4 → 10.0.0.1
+    '64:ff9b::7f00:1', // NAT64 → 127.0.0.1
+    '64:ff9b::a9fe:a9fe' // NAT64 → 169.254.169.254
+  ]) {
+    assert.equal(isPrivateAddress(address), true, `应拦截 ${address}`);
+  }
+  // 公网地址不能被误杀：8.8.8.8 / 1.1.1.1 的 6to4 与 NAT64 形式
+  for (const address of ['2002:0808:0808::', '64:ff9b::0808:0808', '2002:0101:0101::', '64:ff9b::0101:0101']) {
+    assert.equal(isPrivateAddress(address), false, `不应拦截 ${address}`);
+  }
+  // 192.0.0.0/24 与 192.0.2.0/24 是文档/保留段；192.0.3.0/24 起是已分配的全局单播，
+  // 早先 `b === 0` 的写法把整个 /16 都拒了，属于误杀。
+  for (const address of ['192.0.0.1', '192.0.2.1']) {
+    assert.equal(isPrivateAddress(address), true, `应拦截 ${address}`);
+  }
+  for (const address of ['192.0.3.1', '192.0.9.9', '192.0.255.254']) {
+    assert.equal(isPrivateAddress(address), false, `不应拦截 ${address}`);
+  }
+});
+
+test('runDuckSearch: 上游调用前先选身份（否则绕过 IdentityPool 的 per-identity rps=1）', async () => {
+  const events = [];
+  const identityCalls = [];
+  const config = makeConfig({ webTools: { searchModel: null, contentConcurrency: 1 } });
+  const ctx = {
+    config,
+    duck: {
+      async chat() {
+        return { content: '', sources: [], citations: [] };
+      }
+    },
+    signal: undefined,
+    async selectIdentity(options) {
+      events.push('selectIdentity');
+      identityCalls.push(options);
+    },
+    async callUpstream(task) {
+      events.push('callUpstream');
+      return task({ client: ctx.duck });
+    }
+  };
+
+  await runDuckSearch(ctx, { query: 'x', count: 1, oriQuestion: null, localization: null, needContent: false });
+
+  assert.equal(identityCalls.length, 1, '必须只选一次身份');
+  // Search 是无状态端点，不得产生会话绑定；免费模型不带 paidModel 需求
+  assert.deepEqual(identityCalls[0], { sessionKey: null, paidModel: false });
+  // 顺序很关键：先拿到 identityRoute，callUpstream 才会走身份池队列
+  assert.deepEqual(events, ['selectIdentity', 'callUpstream']);
+});
+
+test('runDuckSearch: 没有 selectIdentity 的上下文仍可用（不强行要求）', async () => {
+  const config = makeConfig({ webTools: { searchModel: null, contentConcurrency: 1 } });
+  const ctx = {
+    config,
+    duck: {
+      async chat() {
+        return { content: '', sources: [], citations: [] };
+      }
+    },
+    signal: undefined,
+    async callUpstream(task) {
+      return task({ client: ctx.duck });
+    }
+  };
+  await assert.doesNotReject(() =>
+    runDuckSearch(ctx, { query: 'x', count: 1, oriQuestion: null, localization: null, needContent: false })
+  );
+});
+
+test('date: published → ISO 与运行时区无关，非法日期与自由文本为 null', async () => {
+  // docs/API.md 承诺 `date` 是 ISO 日期或 null。
+  // 时区是这里的真实陷阱：`new Date('September 01, 2024')` 按**本地时区**午夜解析，
+  // 再 toISOString() 转 UTC，在 UTC+8 部署上得到 '2024-08-31'（早一天）。
+  // 因此实现必须走 Date.UTC；本用例断言**固定值**，而不是拿 new Date() 做对照——
+  // 否则测试会随运行时区一起漂移，测不出缺陷。
+  const cases = [
+    // 上游实测格式（docs/ACCEPTANCE.md §2.69.5：`published` 形如 "September 01, 2024"）
+    { published: 'September 01, 2024', expected: '2024-09-01' },
+    // 月份缩写
+    { published: 'Sep 1, 2024', expected: '2024-09-01' },
+    { published: 'Sept 1, 2024', expected: '2024-09-01' },
+    // ISO date-only 原样通过
+    { published: '2024-09-01', expected: '2024-09-01' },
+    // 不存在的日期不得被 Date 滚成 3 月 2 日
+    { published: '2024-02-31', expected: null },
+    { published: '2023-02-29', expected: null },
+    // 自由文本不是日期：返回 null，不伪装成 date
+    { published: 'Sep 2024 前后', expected: null },
+    { published: '最近一周', expected: null },
+    // 缺失
+    { published: undefined, expected: null },
+    { published: '', expected: null }
+  ];
+  const sources = cases.map((entry, index) => ({
+    id: index,
+    url: `https://date.example/${index}`,
+    title: `d${index}`,
+    ...(entry.published === undefined ? {} : { published: entry.published })
+  }));
+  const results = mapSourcesToResults(sources, { count: cases.length, summaries: new Map() });
+  assert.equal(results.length, cases.length);
+  cases.forEach((entry, index) => {
+    assert.equal(
+      results[index].date,
+      entry.expected,
+      `published=${JSON.stringify(entry.published)} 期望 ${JSON.stringify(entry.expected)}，实得 ${JSON.stringify(results[index].date)}`
+    );
+  });
+
+  // unix 秒 / 毫秒：换算成 UTC 日历日（这里不断言具体日期，只断言形状，避免把时区差异写进断言）
+  const numeric = mapSourcesToResults(
+    [
+      { id: 0, url: 'https://date.example/s', title: 's', published: 1740000000 },
+      { id: 1, url: 'https://date.example/ms', title: 'm', published: 1740000000000 }
+    ],
+    { count: 2, summaries: new Map() }
+  );
+  assert.match(numeric[0].date, /^\d{4}-\d{2}-\d{2}$/, 'unix 秒应转成 ISO 日期');
+  assert.match(numeric[1].date, /^\d{4}-\d{2}-\d{2}$/, 'unix 毫秒应转成 ISO 日期');
+  assert.equal(numeric[0].date, numeric[1].date, '同一时刻的秒/毫秒应得到同一天');
+
+  // 带显式时区的时间戳按真实 instant 处理（这是调用方明确表达的时刻，转 UTC 日期才正确）
+  const zoned = mapSourcesToResults(
+    [{ id: 0, url: 'https://date.example/z', title: 'z', published: '2024-09-01T23:30:00-04:00' }],
+    { count: 1, summaries: new Map() }
+  );
+  assert.equal(zoned[0].date, '2024-09-02', '显式时区应按 instant 转 UTC 日期');
+});
+
+test('fetchDocument: 响应体读取阶段超时 → 504 fetch_timeout（而不是 500）', async () => {
+  // 只发响应头、永不结束响应体：fetch 会成功返回 200，卡住的是读体阶段。
+  // AbortSignal.timeout 抛的是 TimeoutError（name 不是 AbortError），
+  // 若不单独映射就会以非 OpenAIError 逃逸成 500。
+  const site = await startLocalSite((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.write('<html><body><p>partial');
+    // 故意不调用 res.end()
+  });
+  try {
+    await assert.rejects(
+      () =>
+        fetchDocument({
+          url: `${site.origin}/slow`,
+          fetchImpl: globalThis.fetch,
+          config: { webTools: { timeoutMs: 150, allowPrivateNetwork: true } }
+        }),
+      (error) => {
+        assert.equal(error.code, 'fetch_timeout');
+        assert.equal(error.status, 504);
+        return true;
+      }
+    );
+  } finally {
+    site.server.closeAllConnections?.();
+    await new Promise((resolve) => site.server.close(resolve));
+  }
+});
+
+test('runDuckSearch: paidModel 与 chat.js 同口径（付费模型 + allowPaidModels 才要求订阅身份）', async () => {
+  // `selectIdentity({ paidModel })` 决定 IdentityPool 走 free 还是 subscribed 候选
+  // （identity-pool.js `_candidates(paidModel)`）。Search 若不传 paidModel，
+  // 付费 searchModel + allowPaidModels=true 时会拿 free 身份去跑付费模型。
+  // 口径必须与 chat.js 完全一致：config.duck.allowPaidModels === true && model.paid
+  const cases = [
+    { allowPaidModels: true, searchModel: 'claude-sonnet-5-5', expectedId: 'claude-sonnet-5-5', expectedPaid: true },
+    { allowPaidModels: true, searchModel: 'gpt-6-luna', expectedId: 'gpt-6-luna', expectedPaid: false },
+    { allowPaidModels: false, searchModel: null, expectedId: 'gpt-6-luna', expectedPaid: false }
+  ];
+
+  for (const entry of cases) {
+    const config = makeConfig({
+      duck: { allowPaidModels: entry.allowPaidModels },
+      webTools: { searchModel: entry.searchModel, contentConcurrency: 1 }
+    });
+    // 先确认模型解析结果本身，避免把「解析失败」误判成「paidModel 传错」
+    const resolved = resolveSearchModelDetails(config);
+    assert.equal(resolved.id, entry.expectedId);
+    assert.equal(resolved.paid, entry.expectedPaid);
+
+    const identityCalls = [];
+    const ctx = {
+      config,
+      duck: { async chat() { return { content: '', sources: [], citations: [] }; } },
+      signal: undefined,
+      async selectIdentity(options) {
+        identityCalls.push(options);
+      },
+      async callUpstream(task) {
+        return task({ client: ctx.duck });
+      }
+    };
+    await runDuckSearch(ctx, { query: 'x', count: 1, oriQuestion: null, localization: null, needContent: false });
+    assert.equal(identityCalls.length, 1);
+    assert.deepEqual(
+      identityCalls[0],
+      { sessionKey: null, paidModel: entry.expectedPaid },
+      `allowPaidModels=${entry.allowPaidModels} searchModel=${entry.searchModel}`
+    );
+  }
+});
+
+test('search: 身份池回归 —— 真实 server 上 Search 走 per-identity 队列且不写会话绑定', async () => {
+  // 单测里的 fake ctx 只能证明 runDuckSearch「调了 selectIdentity」，
+  // 证明不了 context.js 真的据此分流到 IdentityPool。本用例走真实装配：
+  // startTestServer({ withIdentities: true }) 会装真 IdentityPool + 默认 createRuntime。
+  //
+  // preHeaderKeepaliveDelayMs 调到 600000：默认 8000 的 commit 会先发 200 头，
+  // 之后的 X-Duckai-Identity-* 只能进日志；调大后响应结束前头未提交，才能断言响应头。
+  const dataDir = path.join(os.tmpdir(), `duckai-tools-pool-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const duck = new MockDuckClient();
+  duck.chatBehavior = searchBehavior();
+  const server = await startTestServer({
+    duck,
+    dataDir,
+    withIdentities: true,
+    cleanup: false,
+    config: makeConfig({ http: { preHeaderKeepaliveDelayMs: 600000 } })
+  });
+  try {
+    const pool = server.identityPool;
+    await pool.generate({ count: 2 });
+
+    const res = await v1Request(server.baseUrl, '/v1/tools/search', { method: 'POST', body: { query: 'x' } });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.json.results.length > 0, true);
+
+    // 1) 响应头带池内身份 → selectIdentity 成功并写入 ctx.res
+    const identityId = res.headers.get('x-duckai-identity-id');
+    assert.ok(identityId, 'Search 应经 selectIdentity 路由到池内身份');
+    // 2) 该身份的 queue 有 1 次请求 → callUpstream 真走了 IdentityPool.run（context.js 分流）
+    assert.ok(pool.queueStats(identityId).requests >= 1, '该身份队列应记录请求');
+    assert.ok(pool.queueStats().totals.requests >= 1);
+    // 3) 无状态端点：不产生任何会话绑定（sessionKey 显式传 null）
+    assert.equal(pool.listBindings({ limit: 1000 }).total, 0, 'Search 不应写会话绑定');
+    // 4) upstream 日志带 identityId（与其他 /v1/* 端点一致）
+    const logs = server.store.getLogs({ kind: 'upstream', limit: 50 });
+    const entry = (logs.items || []).find((item) => item.endpoint === 'POST /v1/tools/search');
+    assert.ok(entry, '应有 /v1/tools/search 的上游日志');
+    assert.equal(entry.identityId, identityId);
+  } finally {
+    await server.close();
+    await fs.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
 });

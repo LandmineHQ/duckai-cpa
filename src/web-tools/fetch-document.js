@@ -180,6 +180,24 @@ export async function fetchDocument({ url, fetchImpl, signal, config, lookup, us
   const timeoutSignal = AbortSignal.timeout(Math.max(1, timeoutMs));
   const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
+  /**
+   * 把读取阶段的异常统一成 504 / 原样抛出。
+   *
+   * `AbortSignal.timeout()` 拒绝时抛的是 `TimeoutError`（DOMException code 23），
+   * 不是 `AbortError`，所以 `openai/errors.js` 的 `isAbortError` 认不出它——
+   * 不包这一层，读体超时会以非 OpenAIError 逃逸，客户端看到 500 而不是 504。
+   */
+  const mapReadFailure = (error) => {
+    if (signal?.aborted) return error; // 客户端断开 → 交给 server 层记 499
+    if (timeoutSignal.aborted) {
+      return fetchError(`抓取超时（${timeoutMs}ms）`, { status: 504, code: 'fetch_timeout' });
+    }
+    return fetchError(`读取响应体失败：${error?.message || String(error)}`, {
+      code: 'fetch_failed',
+      detail: error?.code ?? error?.name ?? null
+    });
+  };
+
   let current = await assertUrlAllowed(url, { allowPrivateNetwork, lookup });
   let response = null;
 
@@ -246,7 +264,14 @@ export async function fetchDocument({ url, fetchImpl, signal, config, lookup, us
   }
 
   const { mime, charset: declaredCharset } = parseContentType(response.headers.get('content-type'));
-  const buffer = await readBodyWithLimit(response, maxBytes);
+  let buffer;
+  try {
+    buffer = await readBodyWithLimit(response, maxBytes);
+  } catch (error) {
+    // 413 等已是结构化错误，原样抛；只有底层读取/超时异常才需要重映射。
+    if (error instanceof OpenAIError) throw error;
+    throw mapReadFailure(error);
+  }
   const sniffed = HTML_TYPES.has(mime) || !mime ? sniffMetaCharset(buffer) : null;
   const text = decodeBody(buffer, declaredCharset || sniffed);
 

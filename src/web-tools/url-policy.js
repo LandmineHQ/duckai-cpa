@@ -49,7 +49,7 @@ export function isPrivateIPv4(address) {
   if (a === 169 && b === 254) return true; // link-local（含云元数据 169.254.169.254）
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 192 && b === 0) return true; // 192.0.0.0/24 + 192.0.2.0/24 文档段
+  if (a === 192 && b === 0 && (octets[2] === 0 || octets[2] === 2)) return true; // 192.0.0.0/24 + 192.0.2.0/24 文档段
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
   if (a === 198 && b === 51) return true; // 198.51.100.0/24 文档段
   if (a === 203 && b === 0) return true; // 203.0.113.0/24 文档段
@@ -75,11 +75,33 @@ function embeddedIPv4(address) {
   return null;
 }
 
+/**
+ * 解出 6to4 / NAT64 里嵌入的 IPv4（只处理可无歧义还原的前缀）。
+ *
+ *  2002:AABB:CCDD::/48  →  AABB:CCDD 即 IPv4（6to4，RFC 3056）
+ *  64:ff9b::AABB:CCDD  →  IPv4（NAT64 well-known prefix，RFC 6052）
+ *
+ * 其余过渡机制（Teredo 2001::/32 等）不做推断：它们的嵌入位置带位翻转，
+ * 猜错会把公网地址误判成内网，反而造成误杀。
+ */
+function embeddedTransitionIPv4(address) {
+  const toDotted = (hi, lo) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  const sixToFour = /^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/.exec(address);
+  if (sixToFour) return toDotted(parseInt(sixToFour[1], 16), parseInt(sixToFour[2], 16));
+  const nat64 = /^64:ff9b::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(address);
+  if (nat64) return toDotted(parseInt(nat64[1], 16), parseInt(nat64[2], 16));
+  return null;
+}
+
 /** IPv6 地址是否属于不可出网的段。 */
 export function isPrivateIPv6(address) {
   const lower = String(address).toLowerCase().split('%')[0]; // 去掉 zone id
   const mapped = embeddedIPv4(lower);
   if (mapped) return isPrivateIPv4(mapped);
+  // 6to4（2002::/16）与 NAT64 well-known prefix（64:ff9b::/96）内嵌 IPv4，
+  // 不解码就会成为绕过入口（如 64:ff9b::a9fe:a9fe → 169.254.169.254）。
+  const v4 = embeddedTransitionIPv4(lower);
+  if (v4) return isPrivateIPv4(v4);
   if (lower === '::' || lower === '::1') return true;
   // 展开首组，判断 fc00::/7 与 fe80::/10 与 ff00::/8
   const firstGroup = lower.split(':').find((group) => group.length > 0);

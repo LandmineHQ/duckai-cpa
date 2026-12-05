@@ -1416,7 +1416,7 @@ DeepSeek 的检索类客户端（如 `deepseek-search` 插件）按 `{base}{pref
 | 字段 | 类型 | 必填 | 范围 / 默认 |
 | --- | --- | --- | --- |
 | `query` | string | 是 | 1–128 字符，`trim` 后非空 |
-| `count` | integer | 否 | 1–50，默认 10 |
+| `count` | integer | 否 | 1–50，默认 10。**是返回条数上限，不承诺凑满**：实际条数取决于上游 citations 命中与 URL 去重结果，上游命中小于此值时不会用无关条目或臆造内容补齐 |
 | `ori_question` | string | 否 | ≤128 字符；仅用于消歧，不原样再搜 |
 | `localization` | string | 否 | ≤64 字符；duck.ai 后端无法真正生效，**接受但忽略** |
 | `need_content` | boolean | 否 | 默认 `false`；`true` 时对每条结果本地抓正文 |
@@ -1445,12 +1445,18 @@ DeepSeek 的检索类客户端（如 `deepseek-search` 插件）按 `{base}{pref
 | 字段 | 来源 | 缺失时 |
 | --- | --- | --- |
 | `title` / `url` / `site_name` | 上游 `citations`（`title` / `url` / `site_name` 或 `domain`） | `title` 回落 `site_name`，再回落 `url`；`site_name` 可 `null` |
-| `date` | 上游 `published`（ISO 日期化） | `null` |
+| `date` | 上游 `published`（ISO 日期化） | `null`（解析不出日期时也返回 `null`，不下发非 ISO 的原文） |
 | `summary` | 模型按引用编号输出的 JSON 摘要 | `""`（解析失败不猜、不二次请求） |
 | `snippet` | 上游 `snippet`，否则 `summary` 前 200 字符 | `""` |
 | `content` | `need_content:true` 时的本地抓取正文 | `""`，并带 `fetch_error` 错误码 |
 
 `rerank_score` / `authority` **不返回**。duck.ai 的 citation 没有排序分数与权威度，填 0 或编造会误导调用方；DeepSeek 插件对「整批缺失」有内置处理，省略是安全契约。
+
+**Search 与其他 `/v1/*` 端点一样先走身份池。** `runDuckSearch` 在调用上游前执行 `ctx.selectIdentity({ sessionKey: null, paidModel })`：不这样做的话 `ctx.callUpstream` 会因缺少 `identityRoute` 而退化到全局队列，绕过 `IdentityPool` 的 per-identity `rps=1`（v2.71 审查修复）。该端点无状态，因此**不传** session key、不产生会话绑定。
+
+`paidModel` 与 `/v1/chat/completions` 同口径：`config.duck.allowPaidModels === true && searchModel.paid === true`（`searchModel.paid` 取自 `src/duck/models.js` 静态目录）。不传会让付费 `webTools.searchModel` 在 `allowPaidModels=true` 时错拿 free 身份。
+
+因此 Search 响应可能携带 `X-Duckai-Identity-Id` 与 `X-Duckai-Identity-Label` 头（与其他 `/v1/*` 端点一致，见上文「会话 → 身份路由（v2.4，`/v1/*`）」），持有 API key 的调用方可以从中看到池内身份 id 与标签。
 
 **`results[]` 的顺序以「正文实际引用」优先。** 上游 `citations` 一次返回的候选常远超 `count`（实测：10 条候选中模型只引用了 5 条），若按上游顺序截断会把被引用的靠后条目丢掉。因此实现先用 `orderSourcesForResults(sources, citations)` 把 `result.citations`（按正文 `CITATION_MARKER_RE` 出现顺序）排到前面，未引用的候选随后补齐，再做 `count` 截断。实测该项修复把 `summary` 填充率从 2/5 提升到 5/5。
 
@@ -1480,6 +1486,8 @@ DeepSeek 的检索类客户端（如 `deepseek-search` 插件）按 `{base}{pref
 
 抓取链路：`redirect: 'manual'` 逐跳处理（每跳重新过 SSRF 策略）→ 流式读取限制 `maxBytes` → charset 嗅探（header `charset` 或 `<meta charset>`）→ `@mozilla/readability` 抽正文 → `turndown` 转 Markdown。Readability 失败时回退 `document.body`，不返回空内容。
 
+**SSRF 策略的边界（v2.71 审查确认）**：默认拒绝 loopback / 私有 / 链路本地 / CGNAT / 组播 / 保留段，含 IPv4-mapped IPv6、6to4（`2002::/16`）与 NAT64（`64:ff9b::/96`）内嵌的 IPv4，重定向每一跳重新校验。两点已知限制：其一，校验用的是**本机** DNS 解析结果，连接阶段会再解析一次，理论上存在 DNS 重绑定窗口（当前 fetch 抽象层无法固化 IP，彻底修复需重构出网层）；其二，走代理时实际连接方是代理，代理侧的解析不受本地策略约束。该策略是纵深防御，不替代 API key 鉴权（`/v1/*` 强制 Bearer）。
+
 | HTTP | code | 场景 |
 | --- | --- | --- |
 | 400 | `invalid_url` | 语法非法 / 非 http(s) / 内嵌凭据 / 超长 |
@@ -1488,7 +1496,7 @@ DeepSeek 的检索类客户端（如 `deepseek-search` 插件）按 `{base}{pref
 | 422 | `unsupported_content` | 非 HTML / 纯文本 / Markdown |
 | 429 | `upstream_rate_limited` | 目标站点 429（保留 `Retry-After`） |
 | 502 | `upstream_fetch_failed` / `too_many_redirects` | 目标非 2xx / 重定向超限 |
-| 504 | `fetch_timeout` | 超过 `timeoutMs`（默认 30s） |
+| 504 | `fetch_timeout` | 超过 `timeoutMs`（默认 30s），含响应体读取阶段 |
 
 ### 配置（`config.webTools`）
 
