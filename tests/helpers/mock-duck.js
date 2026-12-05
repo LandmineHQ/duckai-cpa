@@ -185,6 +185,12 @@ export class MockDuckClient {
     this.chatStarts.push(startedAt);
     this._enter(startedAt);
     try {
+      // v2.70：/v1/images/* 走 chat + imageEndpoint:true；测试里 imageBehavior 也要能驱动这条路径。
+      // 注意不能用 imageGeneration:true 判剢——/v1/chat/completions 带 image_generation 工具时也会置位。
+      const isImageEndpoint = params.imageEndpoint === true;
+      const queued = this._queue.length ? defaultChatBehavior(this._queue.shift()) : null;
+      const behavior =
+        queued || (isImageEndpoint ? { ...defaultChatBehavior(), ...this.imageBehavior } : this.chatBehavior);
       const record = {
         params,
         messages: Array.isArray(params.messages) ? params.messages.map((m) => ({ ...m })) : [],
@@ -192,8 +198,8 @@ export class MockDuckClient {
         acceptedAt: null
       };
       this.calls.chat.push(record);
+      if (isImageEndpoint) this.calls.imageGeneration.push(record);
 
-      const behavior = this._takeChatBehavior();
       const emit = async (fn) => {
         if (typeof fn !== 'function') return;
         fn();
@@ -223,6 +229,10 @@ export class MockDuckClient {
       }
       for (const image of behavior.images || []) {
         await emit(() => handlers.onImage?.(image));
+      }
+      // v2.70：partial-image 预览帧（/v1/images/* 的 stream:true）
+      for (const partial of behavior.partialImages || []) {
+        await emit(() => handlers.onEvent?.({ type: 'image-partial', ...partial }));
       }
       for (const call of behavior.toolCalls || []) {
         await emit(() => handlers.onToolCall?.(call));

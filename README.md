@@ -34,11 +34,11 @@ It ships with a complete self-hosted control plane: identity pool management, su
 
 ### API surface
 
-- **OpenAI-compatible endpoints**: `/v1/chat/completions` (stream + non-stream), `/v1/responses`, `/v1/images/generations`, `/v1/models`, `/v1/compact`.
+- **OpenAI-compatible endpoints**: `/v1/chat/completions` (stream + non-stream), `/v1/responses`, `/v1/images/generations`, `/v1/images/edits`, `/v1/images/content/:id`, `/v1/models`, `/v1/compact`.
 - **Native SSE streaming** with `delta.content`, `reasoning_content`, url citations, generated images and usage chunks.
 - **Responses API** with official event sequence (`response.created` → deltas → `response.completed`).
 - **Web search** as `tools:[{"type":"web_search"}]`: citation markers are cleaned, `annotations[].url_citation` and `sources[]` are returned.
-- **Image generation** via `GenerateImage` (OpenAI Images format + chat `message.images` data-URI extension; JPEG/PNG auto-detected).
+- **Image generation and editing** via `GenerateImage` (OpenAI Images format; `size`/`quality` injected as prompt directives, `mask` accepted but not pixel-applied; edits look up an image cache by SHA-256 then dHash and reuse the stored conversation prefix).
 - **Image context across turns**: replayed `image_generation_call` / `image_url` inputs are sent upstream as real image parts (JPEG automatically converted to PNG ≤512px), so follow-up prompts like “modify the previous image” keep visual context instead of degrading to text.
 - **Client tool bridge**: OpenAI `tools[].function` is accepted on both Chat Completions and Responses, auto-normalized between protocols, and returned as native `tool_calls` / `function_call` items. File tools run **client-side** (客户端); the gateway never executes them.
 - **Automatic PDF context spill**: when the text input exceeds duck.ai's 20k-character limit, older turns are rendered into two PDFs — `client-tools.pdf` (client tool protocol) and `conversation-context.pdf` (max 15 pages, 250 lines/page, images embedded) — and attached as `file` parts. The context PDF is persisted per session and reused across turns; manual `/v1/compact` also creates a new context PDF. This bypasses the duck.ai text char limit, not the model token window.
@@ -398,7 +398,9 @@ Frequently used settings:
 | `GET` | `/v1/models` | Model catalog with context limits and capabilities |
 | `POST` | `/v1/chat/completions` | Chat completions (stream / tools / images / reasoning) |
 | `POST` | `/v1/responses` | OpenAI Responses API (stream + non-stream) |
-| `POST` | `/v1/images/generations` | Image generation (`b64_json` / `url`) |
+| `POST` | `/v1/images/generations` | Image generation (`b64_json` / signed `url`) |
+| `POST` | `/v1/images/edits` | Image edit / variation (multipart `image`·`image[]`·`mask` or JSON, `gallery_image_id`, SSE) |
+| `GET` | `/v1/images/content/:id` | Signed-URL image bytes (HMAC token, no Bearer) |
 | `POST` | `/v1/compact` | Server-side conversation compaction |
 | `GET` | `/healthz` | Health/upstream status |
 | `*` | `/admin/api/*` | Admin API (token protected) |

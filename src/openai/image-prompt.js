@@ -100,6 +100,7 @@ export const IMAGE_ASPECT_RATIOS = Object.freeze([
   { id: '4:3', label: '4:3 横构图', short: '4:3', hint: '经典摄影 / 展示', width: 20, height: 15, directive: 'classic 4:3 horizontal aspect ratio, harmonious framing' },
   { id: '3:4', label: '3:4 竖构图', short: '3:4', hint: '人像 / 插画卡片', width: 15, height: 20, directive: '3:4 vertical portrait aspect ratio, well-framed subject' },
   { id: '3:2', label: '3:2 相机', short: '3:2', hint: '单反纪实画幅', width: 21, height: 14, directive: '3:2 DSLR photographic aspect ratio, rule-of-thirds composition' },
+  { id: '2:3', label: '2:3 竖幅', short: '2:3', hint: '竖版人物 / 海报', width: 14, height: 21, directive: '2:3 vertical portrait aspect ratio, upright composition with generous headroom' },
   { id: '21:9', label: '21:9 超宽', short: '21:9', hint: '史诗全景银幕', width: 24, height: 11, directive: 'ultra-wide 21:9 panoramic cinema aspect ratio, sweeping vista' }
 ]);
 
@@ -125,6 +126,57 @@ const STYLE_MAP = new Map(IMAGE_STYLE_PRESETS.map((s) => [s.id, s]));
 const RATIO_MAP = new Map(IMAGE_ASPECT_RATIOS.map((r) => [r.id, r]));
 const MOOD_MAP = new Map(IMAGE_MOOD_PRESETS.map((m) => [m.id, m]));
 
+/** OpenAI Images API 官方 `size` 枚举（v2.70：严格只接受这些值）。 */
+export const OPENAI_IMAGE_SIZES = Object.freeze(['auto', '1024x1024', '1536x1024', '1024x1536']);
+
+/**
+ * OpenAI `size` → 画廊画幅比例 id。
+ * 上游无法精确控制像素，只能靠提示词引导构图比例。
+ * `1536x1024` 实际比例就是 3:2（1.5），`1024x1536` 是 2:3，不是 16:9 / 9:16。
+ * @param {string} size
+ * @returns {string} 画幅 id（`auto` / `1:1` / `3:2` / `2:3`）
+ */
+export function sizeToAspectRatio(size) {
+  const value = String(size || '').trim().toLowerCase();
+  if (value === '1536x1024') return '3:2';
+  if (value === '1024x1536') return '2:3';
+  if (value === '1024x1024') return '1:1';
+  return 'auto';
+}
+
+/** 画幅 id → OpenAI `size`（供响应扩展字段回显）。 */
+export function aspectRatioToSize(aspectRatio) {
+  const value = String(aspectRatio || '').trim();
+  if (value === '1:1') return '1024x1024';
+  if (value === '2:3' || value === '9:16' || value === '3:4') return '1024x1536';
+  if (value === '3:2' || value === '16:9' || value === '4:3' || value === '21:9') return '1536x1024';
+  return 'auto';
+}
+
+/**
+ * OpenAI `quality` → 描述精度/风格强度的提示词前缀。
+ * `quality` 在官方 API 是渲染质量档位；上游无此旋钮，只能翻译成「画面精致度」指令。
+ * @param {string} quality
+ * @returns {{ directive: string, level: 'low'|'medium'|'high'|null }}
+ */
+export function qualityDirective(quality) {
+  const value = String(quality || '').trim().toLowerCase();
+  if (value === 'low' || value === 'fast') {
+    return { level: 'low', directive: 'simple composition, minimal fine detail, efficient rendering' };
+  }
+  if (value === 'high' || value === 'hd') {
+    return {
+      level: 'high',
+      directive:
+        'maximum fidelity and fine detail, crisp micro-texture, precise material rendering, high dynamic range, no artifacts'
+    };
+  }
+  if (value === 'medium' || value === 'standard') {
+    return { level: 'medium', directive: 'balanced detail and clarity, clean rendering' };
+  }
+  return { level: null, directive: '' };
+}
+
 /**
  * 将用户的自然语言描述、风格预设、画幅比例、光影与排除提示组合成发给 duck.ai 的单段提示词。
  */
@@ -135,7 +187,9 @@ export function composeImagePrompt({
   mood = 'none',
   negativePrompt = '',
   customStyle = '',
-  isEdit = false
+  isEdit = false,
+  quality = '',
+  extraDirectives = []
 } = {}) {
   const base = String(prompt || '').trim();
   if (!base) return '';
@@ -145,13 +199,19 @@ export function composeImagePrompt({
   const moodPreset = MOOD_MAP.get(String(mood || 'none'));
   const neg = String(negativePrompt || '').trim();
   const extraStyle = String(customStyle || '').trim();
+  const qualityPreset = qualityDirective(quality);
 
   const directives = [];
   if (stylePreset?.directive) directives.push(`Style: ${stylePreset.directive}`);
   if (extraStyle) directives.push(`Custom aesthetic: ${extraStyle}`);
   if (moodPreset?.directive) directives.push(`Lighting & mood: ${moodPreset.directive}`);
-  if (!isEdit && ratioPreset?.directive) directives.push(`Framing: ${ratioPreset.directive}`);
+  if (qualityPreset.directive) directives.push(`Render quality: ${qualityPreset.directive}`);
+  if (ratioPreset?.directive) directives.push(`Framing: ${ratioPreset.directive}`);
   if (neg) directives.push(`Avoid: ${neg}`);
+  for (const item of Array.isArray(extraDirectives) ? extraDirectives : []) {
+    const text = String(item || '').trim();
+    if (text) directives.push(text);
+  }
 
   if (!directives.length) return base;
   const prefix = isEdit ? 'Modify the previous image based on this instruction' : 'Generate an image';
@@ -163,5 +223,9 @@ export default {
   IMAGE_ASPECT_RATIOS,
   IMAGE_MOOD_PRESETS,
   IMAGE_INSPIRATIONS,
-  composeImagePrompt
+  OPENAI_IMAGE_SIZES,
+  composeImagePrompt,
+  sizeToAspectRatio,
+  aspectRatioToSize,
+  qualityDirective
 };

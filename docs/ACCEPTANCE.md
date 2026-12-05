@@ -1519,3 +1519,88 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 - 压缩摘要路径没有 `onUpstreamAccepted` 钩子，保活只由 pre-header 延迟触发；`preHeaderKeepaliveDelayMs: 0`
   在该路径等于关闭保活（`MockDuckClient.summarizeMessages` 新增的 `delayMs` 仅用于测试）。
 - 未改动 `X-Session-Epoch` 响应头语义（仍表示请求前已持久化 epoch）；未新增前端改动，未运行前端构建。
+
+## 2.68 v2.70 图片接口完整 OpenAI 化（2026-12-05）
+
+> 用户诉求：参考现有图片工坊的参数与参考生图模式，把 `/v1/images/*` 调整为**完整的 OpenAI 格式**
+> 生图与编辑接口；分辨率与画幅通过提示词注入；编辑时先查图片缓存，命中则复用会话（未到上限时），
+> 未命中则新开会话。
+
+### 2.68.1 用户确认的边界（「grill me」对齐结果）
+
+`/grill-me` 是用户侧 slash command，agent 无法自行调用；改用 `ask_question` 做等价对齐，逐项确认如下。
+
+| 议题 | 确认口径 | 落地 |
+| --- | --- | --- |
+| `size` | 严格只接受 `1024x1024` / `1536x1024` / `1024x1536` / `auto`，其它 400 | `OPENAI_IMAGE_SIZES` 白名单 + `invalid_size` |
+| 缓存命中 | 先精确 SHA-256；未命中再同模型 dHash（汉明距离 ≤4/64） | `findByExact` → `findBySimilar`（dHash + 颜色签名） |
+| 会话复用上限 | 不设限，永远复用，让上游报 `conversation_limit` | 删除 `MAX_SESSION_MESSAGES = 64`，`messages_json` 全量追加 |
+| mask / background / quality | `mask` 接受但降级并标注；`quality` 映射提示词；`transparent` 400 | `mask_applied:false` / `qualityDirective` / `unsupported_parameter` |
+| edits 请求形态 | multipart + JSON + 扩展 `gallery_image_id` | `multipart.js` + `collectReferenceImages` + `resolveEditTarget` |
+| 落库与 url | 写入画廊；`url` 改为网关签名 URL | `imageGallery.save` + HMAC 签名 `/v1/images/content/*`（TTL 1 小时） |
+| stream | 实现 SSE，转发 partial 与 completed | `image_generation.*` / `image_edit.*` |
+
+### 2.68.2 实现对照
+
+| 能力 | 实现位置 | 说明 |
+| --- | --- | --- |
+| 公共参数校验 | `src/openai/images-api.js` `parseImagesParams` | prompt ≤ 32000、`n` 1–4、`size` 严格枚举、`output_compression` 0–100 |
+| 参考图解析 | `collectReferenceImages` / `collectMask` | `image` / `image[]` / `images` / `image_url` / `input_image`；data URL 或裸 base64 |
+| multipart | `src/app/http/multipart.js` | 无第三方依赖；重复字段合并数组；`image[]` → `image` |
+| 请求体读取 | `src/app/http/body.js` | `MAX_MULTIPART_BYTES = 64 MiB` 仅 `/v1/images/edits`；其它仍 4 MiB |
+| 输出格式 | `applyOutputFormat` | `png` 真实转码不缩放；`webp` 保留原格式并回 `output_format_applied` |
+| 画廊落库 | `persistImage` / `src/admin/routes/images.js` | v1 与管理后台都调用 `imageCache.indexImage` |
+| 签名 URL | `createImageUrlSigner` / `handleImageContent` | 密钥持久化 SQLite `meta.images.urlSigningKey`；`timingSafeEqual` 校验 |
+| 路由 | `src/app/routes/v1/images.js` | `/generations`、`/edits`、`/content/:id`（`prefix:true`）；content 免 Bearer |
+
+### 2.68.3 图片缓存与编辑链
+
+新增表：`image_hashes`（`sha256` / `dhash` / `color_signature` / `alias_image_id` / `model` / `identity_id` /
+`width` / `height` / `format` / `mime_type`）、`image_sessions`（`root_image_id` / `current_image_id` /
+`model` / `identity_id` / `messages_json` / `turn_count` / `total_chars`）。
+
+匹配顺序与响应 `edit_session.match`：`gallery_image_id` → `exact`（SHA-256）→ `perceptual`（dHash ≤ 4/64 且
+颜色签名平均绝对误差 ≤ 12）→ `miss`（新会话）。
+
+两个必需的非显然机制：
+
+1. **参考图别名**：用户二次编辑发送的是参考图，缓存存的是产出图，字节不同。`indexReferenceImage` 为参考图
+   建 hash 记录并 `alias_image_id` 指向产出图，否则永远 `miss`。
+2. **颜色签名约束**：纯色/低对比图的 dHash 退化（任意两张纯色图汉明距离≈0），仅靠 dHash 会让红图命中蓝图。
+
+三条硬约束：编辑链绑定身份（跨身份回放 `generated-image` 会 400/503）；`messages_json` 不截断；「复用会话」是
+复用网关保存的消息前缀，不是上游会话句柄（duck.ai `/chat` 是无状态消息数组）。
+
+### 2.68.4 本机验证结果
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 编辑端点专项（16 例：multipart / dHash / 命中 / 近似 / 颜色约束 / gallery_image_id / 404 / 缺图 / mask 降级 / size+quality 注入 / png 转码 / stream×2 / stream 参数类 4xx） | `node --test --test-isolation=none tests/openai-image-edits-v270.test.js` | **16 / 16 PASS** |
+| 图片相关五文件（openai-images / image-format-v235 / openai-image-edits-v270 / image-gallery / cdn-keepalive） | `node --test --test-isolation=none --test-concurrency=1 <五文件>` | **38 / 38 PASS** |
+| CDN 保活（含 v1 与管理生图 accepted 后慢 body、前置 429、提交后失败） | `node --test --test-isolation=none --test-concurrency=1 tests/cdn-keepalive.test.js` | **12 / 12 PASS** |
+| 全量 | `npm test` | **621 / 621 PASS，fail 0**（duration 257.7 s；基线 605，本次新增 16 例） |
+
+### 2.68.5 本轮审查发现并修掉的问题
+
+| # | 问题 | 后果 | 修复 |
+| --- | --- | --- | --- |
+| A | `MAX_SESSION_MESSAGES = 64` 截断 `messages_json` | 与用户明确选择冲突；截断后上游 prefix cache 全部失效、参考图被静默丢掉 | 删除常量与截断分支，`createSession` / `appendTurn` 全量保存 |
+| B | `updateSessionChain` 不返回新会话的 `root_image_id` | 首次编辑 `edit_session.root_image_id` 为 `null` | 返回 `{ id, rootImageId }`，miss 时回填 |
+| C | `sizeToAspectRatio` 把 `1536x1024` 当成 `16:9` | 提示词让你要 16:9，实际 1536:1024 是 3:2；`aspect_ratio` 回显也是错的 | 改为 `1:1` / `3:2` / `2:3` / `auto` |
+| D | `buildComposedPrompt` 在编辑时再推一条 `Framing:` | 提示词里出现两个 Framing 行 | 删除该分支；`composeImagePrompt` 统一输出 |
+| E | `runStreaming` 先 `openSSE` 再 `prepare` | `gallery_image_id` 不存在等参数错误变成「HTTP 200 + SSE error 帧」 | `prepare` 上提到 `openSSE` 之前；新增回归用例 |
+| F | 画廊删除不同步清理 `image_hashes` / `image_sessions` | 悬挂 hash 记录与指向已删图的别名；后续 edits 命中不到画廊 | `dropCacheEntries` + `removeImage` 额外 `UPDATE ... SET alias_image_id = NULL` |
+| G | `findBySimilar` 在缺 `color_signature` 时直接放行 | 迁移前的旧行无法验证颜色，纯色图可能误配 | 缺颜色签名即 `continue`（宁 miss 不误配） |
+| H | 管理后台 `/admin/api/images/generate` 未设 `imageEndpoint` | mock 走普通 chat behavior → 无图 → 400 `no_image_returned`；`cdn-keepalive` 两例失败 | 该路由也设 `imageEndpoint:true` |
+| I | `resolveEditTarget` 的 exact 分支写了 `exact.aliasImageId ? 'exact' : 'exact'` | 三元式无意义，可读性误导 | 直接 `match: 'exact'` |
+
+### 2.68.6 全量与未覆盖
+
+- 全量 `npm test`：**621 / 621 PASS，fail 0**（duration 257.7 s）。此前基线 605，本次新增 16 例。
+- 定向：`openai-image-edits-v270` 16/16、图片五文件 38/38、`cdn-keepalive` 12/12、`image-gallery` 2/2、`build-check` 16/16。
+- 全程离线 mock，**未**向真实 `duck.ai` 发送请求；因此上游真实返回的图幅比例、partial 帧可用性、
+  `conversation_limit` 触发点均未在真实上游验证。
+- `size` / `quality` / `background` / `mask` / `output_compression` 在上游没有对应旋钮，只能提示词引导或标注降级；
+  响应中的 `size_requested` / `aspect_ratio` / `quality` 是回显，不是保证值。
+- `output_format:"webp"` 无编码器，保留上游原格式。
+- `response_format:"url"` 的签名 URL 未做 CDN 级缓存穿透测试（`Cache-Control: private, max-age=300`）。

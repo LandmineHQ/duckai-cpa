@@ -15,9 +15,10 @@ import { toOpenAIError } from '../openai/errors.js';
 import { createUpstreamQueue } from '../upstream/queue.js';
 import { createSessionsStore } from '../admin/sessions.js';
 import { createImageGalleryStore } from '../admin/image-gallery.js';
+import { createImageCacheStore, createImageUrlSigner } from '../openai/image-cache.js';
 import { PROJECT_ROOT } from '../config.js';
 import { createNullLogger } from '../logger.js';
-import { readJsonBody } from '../app/http/body.js';
+import { readRequestBody } from '../app/http/body.js';
 import { applyCaptureCors, applyCors } from '../app/http/cors.js';
 import { writeMalformedUrlResponse } from '../app/http/errors.js';
 import { createRouter } from '../app/http/router.js';
@@ -105,6 +106,25 @@ export function createServer(options = {}) {
       imageGallery = createImageGalleryStore({ dataDir: store.dataDir, logger });
     } catch {
       imageGallery = null;
+    }
+  }
+  // v2.70：图片缓存（哈希索引 / 编辑会话链 / 签名 URL）。
+  let imageCache = options.imageCache || null;
+  let imageSigner = options.imageSigner || null;
+  if (store.dataDir) {
+    if (!imageCache) {
+      try {
+        imageCache = createImageCacheStore({ dataDir: store.dataDir, logger });
+      } catch {
+        imageCache = null;
+      }
+    }
+    if (!imageSigner) {
+      try {
+        imageSigner = createImageUrlSigner({ dataDir: store.dataDir, logger });
+      } catch {
+        imageSigner = null;
+      }
     }
   }
 
@@ -278,6 +298,8 @@ export function createServer(options = {}) {
     queue,
     sessions,
     imageGallery,
+    imageCache,
+    imageSigner,
     reconFetch: options.reconFetch || null,
     reconOutDir: options.reconOutDir || null,
     identity,
@@ -410,7 +432,9 @@ export function createServer(options = {}) {
     (async () => {
       try {
         if (['POST', 'PUT', 'PATCH'].includes(ctx.method)) {
-          ctx.body = await readJsonBody(req);
+          const parsed = await readRequestBody(req, { pathname: ctx.pathname });
+          ctx.body = parsed.body;
+          ctx.multipart = parsed.multipart;
         }
         ctx.sessionKey = extractSessionKey(req, ctx.body);
         ctx.conversationKey = extractConversationKey(req, ctx.body);

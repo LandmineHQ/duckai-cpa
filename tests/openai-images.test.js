@@ -26,12 +26,15 @@ test('b64_json（默认）：data[0].b64_json 可解码为 PNG，模型与 promp
     const bytes = decodeImageBase64(res.json.data[0].b64_json);
     assert.ok(isPNG(bytes), 'b64_json must decode to PNG magic bytes');
     assert.equal(duck.calls.imageGeneration.length, 1);
-    assert.equal(duck.calls.imageGeneration[0].params.prompt, '画一只戴墨镜的卡通鸭子');
-    assert.equal(duck.calls.imageGeneration[0].params.model, 'gpt-6-luna');
+    const call = duck.calls.imageGeneration[0].params;
+    assert.equal(call.model, 'gpt-6-luna');
+    // v2.70：prompt 经 composedPrompt 注入（size/quality 翻译成指令），不再是裸 prompt 字段
+    assert.equal(call.imageGeneration, true);
+    assert.match(JSON.stringify(call.messages), /画一只戴墨镜的卡通鸭子/);
   });
 });
 
-test('response_format:"url" → data URL（data:image/png;base64,...）', async () => {
+test('response_format:"url" → 网关签名 URL，可直接 GET 到图片字节', async () => {
   const duck = new MockDuckClient();
   await withServer({ duck, config: makeConfig({ ...ADMIN }) }, async ({ baseUrl }) => {
     const res = await v1Request(baseUrl, '/v1/images/generations', {
@@ -40,10 +43,18 @@ test('response_format:"url" → data URL（data:image/png;base64,...）', async 
     });
     assert.equal(res.status, 200);
     const url = res.json.data[0].url;
-    assert.match(url, /^data:image\/png;base64,/);
-    const bytes = Buffer.from(url.split(',')[1], 'base64');
-    assert.ok(isPNG(bytes));
+    assert.match(url, /^\/v1\/images\/content\//);
     assert.equal(res.json.data[0].b64_json, undefined);
+
+    // 签名 URL 无需 Bearer 即可读取
+    const fetched = await fetch(`${baseUrl}${url}`);
+    assert.equal(fetched.status, 200);
+    const bytes = Buffer.from(await fetched.arrayBuffer());
+    assert.ok(isPNG(bytes));
+
+    // 篡改 token → 403
+    const tampered = await fetch(`${baseUrl}${url.replace(/token=[^&]+$/, 'token=1.deadbeef')}`);
+    assert.equal(tampered.status, 403);
   });
 });
 
@@ -80,6 +91,22 @@ test('请求校验：prompt 必填、n 范围、response_format、size、未知�
     const badSize = await post({ prompt: 'x', size: 'huge' });
     assert.equal(badSize.status, 400);
     assert.equal(badSize.json.error.code, 'invalid_size');
+
+    // v2.70：只接受 OpenAI 官方枚举
+    for (const size of ['1024x1000', '512x512', '2048x2048']) {
+      const res2 = await post({ prompt: 'x', size });
+      assert.equal(res2.status, 400, `size=${size} must be rejected`);
+      assert.equal(res2.json.error.code, 'invalid_size');
+    }
+
+    const badQuality = await post({ prompt: 'x', quality: 'ultra' });
+    assert.equal(badQuality.status, 400);
+    assert.equal(badQuality.json.error.code, 'invalid_quality');
+
+    const transparent = await post({ prompt: 'x', background: 'transparent' });
+    assert.equal(transparent.status, 400);
+    assert.equal(transparent.json.error.code, 'unsupported_parameter');
+    assert.equal(transparent.json.error.param, 'background');
 
     const unknownModel = await post({ prompt: 'x', model: 'gpt-404' });
     assert.equal(unknownModel.status, 400);

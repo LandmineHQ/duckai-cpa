@@ -42,13 +42,17 @@ test('/v1/images/generations：b64_json + revised_prompt + 正确 MIME（上游�
     assert.equal(item.format, 'jpeg');
     assert.equal(item.mime_type, 'image/jpeg');
 
-    // url 模式：data URI 必须是 image/jpeg
+    // url 模式：v2.70 起返回网关签名 URL；MIME 由内容端点给出（必须是 image/jpeg）
     const urlRes = await v1Request(baseUrl, '/v1/images/generations', {
       method: 'POST',
       body: { prompt: '一只橘猫', response_format: 'url' }
     });
     const urlPayload = JSON.parse(urlRes.text);
-    assert.match(urlPayload.data[0].url, /^data:image\/jpeg;base64,/);
+    assert.match(urlPayload.data[0].url, /^\/v1\/images\/content\//);
+    const fetched = await fetch(`${baseUrl}${urlPayload.data[0].url}`);
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.headers.get('content-type'), 'image/jpeg');
+    assert.equal(Buffer.from(await fetched.arrayBuffer()).toString('base64'), JPEG_1X1_B64);
   });
 });
 

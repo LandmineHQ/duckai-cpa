@@ -57,6 +57,7 @@ export function createRequestContextFactory(deps) {
       method: req.method || 'GET',
       query: url.searchParams,
       body: null,
+      multipart: null,
       signal: controller.signal,
       requestId,
       requestStartedAt: startedAt,

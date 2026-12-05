@@ -523,6 +523,53 @@ data/                运行时数据（不入库；含敏感文件）
   - `#/chat`（`webapp/src/app/pages/playground.tsx`）重构为全高 ChatGPT 风格工作区：可折叠左侧会话栏、顶部模型/推理切换、空态快捷建议卡片、支持拖拽/粘贴图片与联网/生图开关的底部胶囊输入框（保留 `data-testid` 与内联摘要折叠卡）；
   - `#/images`（`webapp/src/app/pages/images.tsx`）独立成图片创作工坊：12 种预设风格 + `auto`、8 种可视化比例卡片、光影氛围、`Negative Guidance`、参考图上传、基于画廊作品继续微调（`parentId` 回放完整 `generated-image` 3-part 元组），由 SQLite `image_gallery` 表与 `/admin/api/images/{presets,generate,gallery,gallery/:id,gallery/bulk-delete}` 支撑。
 
+## 9.6 v2.70（2026-12-05）图片接口完整 OpenAI 化：generations / edits / 图片缓存 / 会话复用 / 签名 URL
+
+**端点**
+
+- `POST /v1/images/generations`（JSON）：文生图；
+- `POST /v1/images/edits`：参考图编辑，`multipart/form-data`（上限 **64 MiB**）或 JSON；支持 `gallery_image_id`；
+- `GET /v1/images/content/:id?token=...`：`response_format:"url"` 的落点，**免 Bearer**（URL 本身即凭证），但必须通过 HMAC + 过期校验。
+
+两个写端点共用 `src/openai/images-api.js`（`handleImagesRequest(ctx, kind, assets)`），`src/openai/images.js` 已删除，不留 shim。
+
+**参数语义（必须诚实标注降级）**
+
+- `size` **严格枚举** `1024x1024`/`1536x1024`/`1024x1536`/`auto`，其它值 400 `invalid_size`；数值只经 `sizeToAspectRatio` 转成提示词里的构图比例 → 响应回显 `size_requested` / `aspect_ratio`；
+- `quality`（`auto`/`low`/`medium`/`high`/`standard`/`hd`）只转成渲染精度措辞；
+- `background:"transparent"` 直接 **400 `unsupported_parameter`**（上游只能出不透明图），`auto`/`opaque` 接受；
+- `mask` 接受但不参与像素处理，响应固定 `mask_applied:false` + `mask_note`；
+- `output_format`：`png` 用 pngjs/jpeg-js 真实转码且**不缩放**；`webp` 无编码器 → 保留上游原格式并回 `output_format_applied`；
+- `response_format:"url"` → 网关签名 URL（TTL 1 小时），**不再返回 `data:` URL**；
+- `stream:true` → SSE `image_generation.partial_image` / `image_generation.completed`（edits 为 `image_edit.*`），上游生成阶段失败发 `event: error`；参数类错误在提交 SSE 前返回 HTTP 4xx（`prepare` 先于 `openSSE`）。
+
+**图片缓存（`src/openai/image-cache.js` + `src/db.js`）**
+
+- `image_hashes`：`sha256`（精确命中）/ `dhash`（64 bit 感知哈希）/ `color_signature`（4×4 网格平均 RGB，48 个 float）/ `alias_image_id` / `model` / `identity_id` / `width` / `height` / `format` / `mime_type`；
+- `image_sessions`：`root_image_id` / `current_image_id` / `model` / `identity_id` / `messages_json` / `turn_count` / `total_chars`；
+- 匹配顺序：`gallery_image_id` → SHA-256 精确 → 同模型画廊内 dHash 汉明距离 ≤ 4/64 **且** 颜色签名平均绝对误差 ≤ 12（`perceptual`）→ 新会话（`miss`）。
+
+**两个必需的非显然机制（删掉就会回退）**
+
+1. **`alias_image_id` 别名**：用户二次编辑发的是**参考图**，缓存里存的是**产出图**，两者字节不同。不为参考图建 hash 记录并 alias 到产出图，`findByExact` 永远 miss、落到 dHash。
+2. **颜色签名约束**：纯色/低对比图的 dHash 会退化（任意两张纯色图汉明距离≈0）。只靠 dHash 会让「红色纯色图命中蓝色纯色图」；`COLOR_MAX_DISTANCE = 12` 是必要约束。
+
+**编辑链三条硬约束**
+
+1. **链绑定身份**：`generated-image` 三件套回放跨身份会被上游 400/503，用 `selectIdentity({ sessionKey: 'image-session:<rootImageId>' })` 固定；
+2. **不设消息条数上限**：`image_sessions.messages_json` 永远追加完整前缀（曾有的 `MAX_SESSION_MESSAGES = 64` 已删除）。截断会让上游 prefix cache 全部失效并静默丢掉参考图；真超限交给上游报 `conversation_limit`；
+3. **「复用会话」= 复用网关保存的消息前缀**：duck.ai `/duckchat/v1/chat` 是无状态消息数组，`durableStream.conversationId` 每身份一个，没有按图的会话句柄。文档与错误提示不得写成「上游会话复用」。
+
+**基础设施改动**
+
+- `src/app/http/multipart.js`（新）：无第三方依赖的 multipart 解析器，重复字段合并数组、`image[]` 归一化为 `image`；
+- `src/app/http/body.js`：新增 `MAX_MULTIPART_BYTES = 64 MiB`（仅 `/v1/images/edits`）与 `readRawBody` / `readRequestBody`；其它端点仍 `MAX_BODY_BYTES = 4 MiB`；
+- `src/app/routes/v1/index.js`：`authorizeV1` 对 `/v1/images/content/` 前缀跳过 Bearer；`src/app/routes/v1/images.js` 注册三个端点（content 用 `prefix: true`）；
+- `src/admin/routes/images.js`：画廊保存后调用 `ctx.imageCache.indexImage`，手工生成的图同样可被 edits 命中；
+- **`imageEndpoint: true`**：只存在于传给 `chat()` 的 params，用于让测试 mock 区分「图片端点」与「chat 带 image 工具」（后者 `imageGeneration:true` 也会置位）。`DuckClient` 不会把它写进上游 body。`/v1/images/*` 与 `/admin/api/images/generate` 都必须设。
+
+**测试**：`tests/openai-image-edits-v270.test.js`（16 例）、`tests/openai-images.test.js`、`tests/image-format-v235.test.js`、`tests/image-gallery.test.js`、`tests/cdn-keepalive.test.js`。
+
 ## 10. 文档索引
 
 | 文档 | 内容 |

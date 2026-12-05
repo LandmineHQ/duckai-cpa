@@ -9,6 +9,8 @@
  *  - 每个 store 通过 `createDatabase()` 共享同一个连接（进程内单例）；
  *  - 表：
  *    identities / bindings / subscriptions / logs / usage_events / history / pool_meta / meta
+ *    tool_sets / test_sessions / chat_summaries / context_pdfs / conversation_state / responses /
+ *    image_gallery / image_hashes / image_sessions
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -228,6 +230,36 @@ CREATE TABLE IF NOT EXISTS image_gallery (
 );
 CREATE INDEX IF NOT EXISTS idx_image_gallery_created ON image_gallery(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_image_gallery_style ON image_gallery(style);
+CREATE TABLE IF NOT EXISTS image_hashes (
+  id TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  dhash TEXT,
+  color_signature TEXT,
+  alias_image_id TEXT,
+  model TEXT,
+  identity_id TEXT,
+  width INTEGER,
+  height INTEGER,
+  format TEXT NOT NULL DEFAULT 'jpeg',
+  mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_image_hashes_sha ON image_hashes(sha256);
+CREATE INDEX IF NOT EXISTS idx_image_hashes_model ON image_hashes(model, created_at DESC);
+CREATE TABLE IF NOT EXISTS image_sessions (
+  id TEXT PRIMARY KEY,
+  root_image_id TEXT NOT NULL,
+  current_image_id TEXT,
+  model TEXT,
+  identity_id TEXT,
+  messages_json TEXT NOT NULL,
+  turn_count INTEGER NOT NULL DEFAULT 0,
+  total_chars INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_image_sessions_root ON image_sessions(root_image_id);
+CREATE INDEX IF NOT EXISTS idx_image_sessions_current ON image_sessions(current_image_id);
 `;
 
 const connections = new Map();
@@ -283,6 +315,14 @@ export async function openDatabase(options = {}) {
     if (!conversationColumns.has('client_hash')) db.exec('ALTER TABLE conversation_state ADD COLUMN client_hash TEXT');
     if (!conversationColumns.has('epoch')) db.exec('ALTER TABLE conversation_state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0');
     if (!conversationColumns.has('first_user_hash')) db.exec('ALTER TABLE conversation_state ADD COLUMN first_user_hash TEXT');
+    // v2.70：图片缓存（颜色签名列兼容已有 DB）
+    const imageHashColumns = new Set(db.prepare('PRAGMA table_info(image_hashes)').all().map((column) => column.name));
+    if (!imageHashColumns.has('color_signature')) {
+      db.exec('ALTER TABLE image_hashes ADD COLUMN color_signature TEXT');
+    }
+    if (!imageHashColumns.has('alias_image_id')) {
+      db.exec('ALTER TABLE image_hashes ADD COLUMN alias_image_id TEXT');
+    }
   } catch (error) {
     options.logger?.warn?.('[db] failed to init sqlite', { error: error.message });
     throw error;

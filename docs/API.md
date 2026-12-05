@@ -26,7 +26,7 @@
 2. [模型列表 `GET /v1/models`](#2-模型列表-get-v1models)
 3. [对话补全 `POST /v1/chat/completions`](#3-对话补全-post-v1chatcompletions)
 4. [Responses API `POST /v1/responses`](#4-responses-api-post-v1responses)
-5. [图片生成 `POST /v1/images/generations`](#5-图片生成-post-v1imagesgenerations)
+5. [图片生成与编辑（OpenAI Images 兼容）](#5-图片生成与编辑openai-images-兼容)
 6. [健康检查 `GET /healthz`](#6-健康检查-get-healthz)
 7. [`reasoning_effort` 映射](#7-reasoning_effort-映射)
 8. [工具映射（联网搜索 / 图片生成）](#8-工具映射联网搜索--图片生成)
@@ -559,19 +559,40 @@ data: {"type":"response.output_text.delta","sequence_number":6,"delta":"今天",
 
 ---
 
-## 5. 图片生成 `POST /v1/images/generations`
+## 5. 图片生成与编辑（OpenAI Images 兼容）
 
-上游 duck.ai 通过同一个 `/chat` 端点生成图片，网关封装为 OpenAI Images API。
+上游 duck.ai 通过同一个 `/chat` 端点 + `GenerateImage` 工具产出图片，网关封装为 OpenAI Images API。
+两个端点共用同一条流水线（`src/openai/images-api.js`）：
 
-### 请求参数
+| 端点 | 用途 | 请求体 |
+| --- | --- | --- |
+| `POST /v1/images/generations` | 纯文生图 | JSON |
+| `POST /v1/images/edits` | 带参考图的编辑 / 变体 | `multipart/form-data` 或 JSON |
+| `GET /v1/images/content/:id?token=...` | 取回 `response_format:"url"` 的图片字节 | 签名 URL，无需 Bearer |
+
+> **必须了解的上游限制**：duck.ai 没有像素级 `size` / `quality` 旋钮，也没有「按图片的会话句柄」。
+> `size` 与 `quality` 一律翻译成提示词指令（构图比例、渲染精度）；所谓「复用会话」是复用网关
+> 在 `image_sessions` 表里保存的**消息前缀**，不是上游会话 id。响应中的 `size_requested` /
+> `aspect_ratio` / `quality` 是回显，不是保证值。
+
+### 5.1 公共请求参数（两个端点相同）
 
 | 参数 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `prompt` | string | **是** | 图片描述，≤ 32000 字符 |
 | `model` | string | 否 | 必须支持 `image_generation`（如 `gpt-6-luna`），缺省用默认模型；付费模型需 `allowPaidModels=true` |
-| `n` | number | 否 | 1–4，默认 1（请张图会串行调用一次上游） |
-| `size` | string | 否 | 仅做格式校验（`1024x1024` / `auto`），上游不保证精确尺寸 |
-| `response_format` | string | 否 | `b64_json`（默认）或 `url`（返回 data URL） |
+| `n` | number | 否 | 1–4，默认 1（多张会串行调用上游） |
+| `size` | string | 否 | **严格枚举**：`1024x1024` / `1536x1024` / `1024x1536` / `auto`；其它值 → `400 invalid_size`。映射到画幅 `1:1` / `3:2` / `2:3` / `auto` |
+| `quality` | string | 否 | `auto` / `low` / `medium` / `high` / `standard` / `hd`；只影响提示词里的精度措辞 |
+| `response_format` | string | 否 | `b64_json`（默认）或 `url`（网关签名 URL，TTL 1 小时） |
+| `output_format` | string | 否 | `png` / `jpeg` / `webp`；`png` 会真实转码，`webp` 无编码器 → 保留上游原格式并回 `output_format_applied` |
+| `output_compression` | number | 否 | 0–100；上游无此旋钮，仅接受并回显 |
+| `background` | string | 否 | `auto` / `opaque` 接受；`transparent` → `400 unsupported_parameter`（上游只能出不透明图） |
+| `moderation` | string | 否 | `auto` / `low`；接受并回显，不改变上游行为 |
+| `stream` | boolean | 否 | `true` 时返回 SSE（见 5.4） |
+| `user` | string | 否 | 透传到日志，用于追踪 |
+
+### 5.2 文生图
 
 ```bash
 curl http://127.0.0.1:8787/v1/images/generations \
@@ -580,26 +601,138 @@ curl http://127.0.0.1:8787/v1/images/generations \
   -d '{
     "model": "gpt-6-luna",
     "prompt": "一只戴墨镜的橘猫，扁平插画风，纯色背景",
-    "n": 1,
-    "response_format": "b64_json"
+    "size": "1536x1024",
+    "quality": "high",
+    "n": 1
   }'
 ```
-
-响应：
 
 ```json
 {
   "created": 1793514000,
-  "data": [{ "b64_json": "/9j/4AAQSkZJRgABAQ..." }],
+  "data": [
+    {
+      "b64_json": "/9j/4AAQSkZJRgABAQ...",
+      "revised_prompt": "一只戴墨镜的橘猫，扁平插画风，纯色背景",
+      "format": "jpeg",
+      "mime_type": "image/jpeg",
+      "id": "img_9f3c1a2b7d4e"
+    }
+  ],
   "model": "gpt-6-luna",
-  "model_display_name": "GPT Image",
-  "response_id": "img_4d2a..."
+  "model_display_name": "GPT Image 2",
+  "response_id": "img_4d2a...",
+  "size_requested": "1536x1024",
+  "aspect_ratio": "3:2",
+  "quality": "high"
+```
+
+`response_format:"url"` 时 `data[]` 为 `{ "url": "/v1/images/content/<id>?token=<expires>.<sig>", "expires_at": "..." }`。
+该 URL 用 HMAC 签名（密钥持久化在 SQLite `meta.images.urlSigningKey`），**不需要 Bearer**，过期或篡改 → `403 invalid_image_token`。
+
+### 5.3 图片编辑
+
+两种请求形态，语义相同。
+
+**形态 A：multipart/form-data（与 OpenAI 官方 SDK 一致）**
+
+```bash
+curl http://127.0.0.1:8787/v1/images/edits \
+  -H "Authorization: Bearer sk-duck-REPLACE_ME" \
+  -F model=gpt-6-luna \
+  -F prompt="把背景换成黄昏海面，保留主体" \
+  -F image=@./cat.png \
+  -F size=1024x1024
+```
+
+| 表单字段 | 说明 |
+| --- | --- |
+| `image` / `image[]` | 参考图文件，支持重复字段（最多 4 张）；也接受 `image_url` / `input_image` |
+| `mask` | 接受但**不做像素级蒙版**；响应带 `mask_applied: false` + `mask_note` |
+| 其它 | 与 5.1 公共参数同名 |
+
+multipart 体积上限 **64 MiB**（仅 `/v1/images/edits`；其它端点仍是 4 MiB）。JSON 形态的请求体上限仍是 **4 MiB**，
+也就是 base64 后约 3 MiB 原图；更大的图请用 multipart。
+
+**形态 B：application/json**
+
+```json
+{
+  "prompt": "把背景换成黄昏海面，保留主体",
+  "image": "data:image/png;base64,iVBORw0KGgo...",
+  "gallery_image_id": "img_9f3c1a2b7d4e"
 }
 ```
 
-- `response_format:"url"` 时返回 `{ "url": "data:image/jpeg;base64,..." }`，仍是 data URL（无对象存储）。
-- 模型不支持图片生成 → `400 model_not_supported`；`tools.imageGeneration=false` → `400 tool_disabled`。
-- 上游未返回图片 → `400 no_image_returned`。
+- `image` 接受 data URL 或裸 base64（也接受 `images[]` / `image_url` / `input_image`）；
+- `gallery_image_id` 直接引用画廊已有作品，此时可**省略** `image`。
+
+**参考图 → 会话复用规则**
+
+编辑前网关先查图片缓存，命中则复用该链的消息前缀，未命中才开新会话：
+
+| `match` | 判定 | 行为 |
+| --- | --- | --- |
+| `gallery_image_id` | 显式指定的画廊 id | 直接用该记录 |
+| `exact` | 参考图字节的 SHA-256 命中画廊 | 复用该链的消息前缀 |
+| `perceptual` | 同模型画廊内 dHash 汉明距离 ≤ 4/64 **且** 颜色签名平均误差 ≤ 12 | 视为同一张图，复用链 |
+| `miss` | 都没命中 | 新会话，参考图按 user 上传图发送 |
+
+响应中的 `edit_session` 说明实际判定：
+
+```json
+"edit_session": {
+  "match": "exact",
+  "reused": true,
+  "root_image_id": "img_9f3c1a2b7d4e"
+}
+```
+
+`perceptual` 命中时会额外带 `distance`（汉明距离，0–64）。`reused:false` 表示命中画廊但尚无编辑历史，
+此时用「原始提示词 + assistant 生成图」补前缀。
+
+**其它约束**
+
+- 编辑链固定同一身份：`generated-image` 三件套回放跨身份会被上游 400/503，网关按链绑定 identity；
+- 会话链**不设消息条数上限**，永远复用完整前缀；上下文真超限交给上游报 `conversation_limit`，网关转成结构化错误；
+- 参考图统一转 PNG 并缩到 512px（上游只接受 PNG/WebP，JPEG 会 400 sc22），因此像素级保真有限；
+- 最多 4 张参考图，超出 → `400 too_many_images`。
+
+### 5.4 流式（`stream: true`）
+
+SSE 事件序列：
+
+```
+event: image_generation.partial_image
+data: {"type":"image_generation.partial_image","b64_json":"...","partial_image_index":0,"format":"jpeg"}
+
+event: image_generation.completed
+data: {"type":"image_generation.completed","created":1793514000,"data":[...],"model":"gpt-6-luna","response_id":"img_..."}
+```
+
+`/v1/images/edits` 的事件名为 `image_edit.partial_image` / `image_edit.completed`。失败时发 `event: error`。
+partial 帧的可用性取决于上游是否下发中间预览；没有时只会有 completed 帧。
+
+参数类错误（`invalid_size`、`prompt_required`、`image_required`、`image_not_found` 等）在提交 SSE 之前就返回
+普通 HTTP 4xx JSON；只有上游生成阶段的失败才发 `event: error`（此时 HTTP 已是 200）。
+
+### 5.5 错误码
+
+| 场景 | 错误 |
+| --- | --- |
+| 缺少 prompt / 为空 | `400 prompt_required` |
+| prompt 超长 | `400 prompt_too_long` |
+| `size` 不在枚举内 | `400 invalid_size` |
+| `quality` / `response_format` / `output_format` / `background` / `moderation` 非法 | `400 invalid_*` |
+| `background:"transparent"` | `400 unsupported_parameter` |
+| edits 缺 `image` 且无 `gallery_image_id` | `400 image_required` |
+| `gallery_image_id` 不存在 | `404 image_not_found` |
+| 参考图不是 data URL / base64 | `400 invalid_image` |
+| 参考图超过 4 张 | `400 too_many_images` |
+| 模型不支持图片生成 | `400 model_not_supported` |
+| `tools.imageGeneration=false` | `400 tool_disabled` |
+| 上游未返回图片 | `400 no_image_returned` |
+| 签名 URL 过期 / 被篡改 | `403 invalid_image_token` |
 
 ---
 
@@ -965,9 +1098,11 @@ v2 有三类 429，处理方式不同：
 匿名会话下多数模型不返回推理摘要；`reasoning_effort` 只影响上游请求参数，
 不保证一定返回 `reasoning_content`。若为 `none` 则一定没有推理内容。
 
-### 图片返回的是 base64，不是 URL
+### 图片返回的是 base64 还是 URL？
 
-`/v1/images/generations` 默认返回 `b64_json`；`response_format:"url"` 返回的是 `data:` URL。
+`/v1/images/generations` 与 `/v1/images/edits` 默认返回 `b64_json`；`response_format:"url"` 返回
+**网关签名 URL**（`/v1/images/content/<id>?token=...`，TTL 1 小时，免 Bearer，可被浏览器/CDN 直接取用）。
+旧版本返回的 `data:` URL 已不再生成。
 需要持久化请客户端自行解码保存（注意 `jpeg` 格式需补 `.jpg` 后缀）。
 
 ### 支持 function calling / 自定义工具吗？
@@ -1044,7 +1179,9 @@ Responses API 支持官方 `previous_response_id` 链式（网关保存 response
 - **v2 是破坏性版本**：`/v1/*` 强制 API Key、删除 `auth.required`、删除旧单次 `POST /admin/api/test`、
   日志/统计拆分（`stats.upstream` / `stats.admin`、`recentUpstream` / `recentAdmin`）、新增 RPS 队列与
   免费/付费模型。旧 v1 前端（手写 `web/index.html`）已被 React 控制台替换；旧 data 文件会自动迁移或丢弃；
-- 兼容 OpenAI Chat Completions / Responses / Images 的**常用子集**，扩展字段（`sources`、`images`、
+- 兼容 OpenAI Chat Completions / Responses / Images 的**常用子集**；`/v1/images/*` 自 v2.70 起覆盖 generations / edits / 签名 URL / SSE，
+  `size`、`quality` 只能经提示词引导（上游无像素级旋钮），`mask` 与 `background:"transparent"` 按 §5 处理；
+  扩展字段（`sources`、`images`、
   `reasoning_content`、`estimated`、`queueWaitMs`）在标准客户端中可安全忽略；
 - 上游 duck.ai 协议可能变化：若出现 418/429/字段变更，请先查看 `docs/PROTOCOL.md`、
   `docs/PROTOCOL-ERRORS.md` 与 `GET /healthz`，再调整 `config/config.example.json` 或等待网关适配更新。
@@ -1076,7 +1213,7 @@ Responses API 支持官方 `previous_response_id` 链式（网关保存 response
 }
 ```
 
-- `response_format:"url"` 时 `data[0]` 是 `{ "url": "data:image/jpeg;base64,..." }`；
+- `response_format:"url"` 时 `data[0]` 是签名 URL（见 §5.2）；v2.70 之前返回的 `data:` URL 已不再生成；
 - duck.ai 实际返回 **JPEG**，网关按 base64 魔数探测真实格式，`format`/`mime_type`/data URI 的 MIME 一致；
 - `revised_prompt` 回显请求的 prompt（OpenAI 兼容字段）。
 
@@ -1201,3 +1338,56 @@ Chat Completions 没有官方的 assistant 图片字段，采用主流 OpenAI �
 ## v2.60 工具调用容错
 
 上游返回被截断的 `{"tool_call":...}`（少闭合括号）时，网关会补齐 JSON 后解析为 `tool_calls` / `function_call`，不会把原始 JSON 字符串作为 assistant 正文透传给客户端。
+
+## v2.70 图片接口完整 OpenAI 化（generations / edits / 签名 URL）
+
+**端点**
+
+| 端点 | 说明 |
+| --- | --- |
+| `POST /v1/images/generations` | 文生图，JSON |
+| `POST /v1/images/edits` | 参考图编辑，`multipart/form-data`（上限 64 MiB）或 JSON；支持 `gallery_image_id` |
+| `GET /v1/images/content/:id?token=...` | 取回签名 URL 图片字节，**免 Bearer** |
+
+**参数语义（诚实标注降级）**
+
+- `size` 严格枚举 `1024x1024` / `1536x1024` / `1024x1536` / `auto`，其它值 400；数值只翻译成提示词里的构图比例（`sizeToAspectRatio`，分别对应 `1:1` / `3:2` / `2:3` / `auto`），上游没有像素级尺寸旋钮；
+- `quality`（`low`/`medium`/`high`/`standard`/`hd`/`auto`）只翻译成渲染精度措辞；
+- `background:"transparent"` 直接 400 `unsupported_parameter`（上游只能出不透明图）；`auto`/`opaque` 接受；
+- `mask` 接受但不参与像素处理，响应固定带 `mask_applied:false` 与 `mask_note`；
+- `output_format`：`png` 用纯 JS（pngjs/jpeg-js）真实转码、不缩放；`webp` 无编码器，保留上游原格式并在响应里回 `output_format_applied`；
+- `response_format:"url"` 返回网关签名 URL（HMAC + 过期令牌，TTL 1 小时），不再返回 `data:` URL；
+- `stream:true` 发 SSE：`image_generation.partial_image` / `image_generation.completed`，edits 为 `image_edit.*`，失败发 `event: error`。
+
+**图片缓存与编辑链复用**
+
+新增 SQLite 表（`src/db.js`）：
+
+- `image_hashes`：`sha256`（精确命中）、`dhash`（64 bit 感知哈希）、`color_signature`（4×4 网格平均 RGB，48 个 float）、`alias_image_id`（参考图 → 产出图别名）、`model` / `identity_id` / `width` / `height` / `format` / `mime_type`；
+- `image_sessions`：`root_image_id` / `current_image_id` / `model` / `identity_id` / `messages_json` / `turn_count` / `total_chars`。
+
+匹配顺序（`src/openai/image-cache.js`）：
+
+1. `gallery_image_id` 显式指定；
+2. 参考图字节 SHA-256 精确命中；
+3. 同模型画廊内 dHash 汉明距离 ≤ 4/64 **且** 颜色签名平均绝对误差 ≤ 12（`COLOR_MAX_DISTANCE`）→ `perceptual`；
+4. 都未命中 → 新会话，参考图按 user 上传图（PNG ≤512）发送。
+
+`alias_image_id` 是必需机制：用户第二次编辑发的是**参考图**，缓存里存的是**产出图**，两者字节不同；不为参考图建别名就会永远 `miss`。
+
+颜色签名也是必需的：纯色/低对比图的 dHash 会退化（任意两张纯色图距离≈0），只靠 dHash 会让「红色纯色图命中蓝色纯色图」。
+
+**编辑链的三条硬约束**
+
+1. **链绑定身份**：`generated-image` 三件套回放跨身份会被上游 400/503，用 `selectIdentity({ sessionKey: 'image-session:<rootImageId>' })` 固定；
+2. **不设消息条数上限**：`image_sessions.messages_json` 永远追加完整前缀，不裁剪；截断会让上游 prefix cache 全部失效并静默丢掉参考图。真超限交给上游报 `conversation_limit`，由网关转结构化错误；
+3. **复用的是消息前缀，不是上游会话句柄**：duck.ai `/duckchat/v1/chat` 是无状态消息数组，`durableStream.conversationId` 是每身份一个，无法按图分支。
+
+**其它实现细节**
+
+- `src/app/http/multipart.js`：无第三方依赖的 multipart 解析器（`readBoundary` / `parseMultipart` / `firstField` / `listField`），重复字段合并为数组，`image[]` 归一化为 `image`；
+- `src/app/http/body.js`：`MAX_MULTIPART_BYTES = 64 MiB` 仅对 `/v1/images/edits` 生效，其它端点仍是 `MAX_BODY_BYTES = 4 MiB`；`readRequestBody` 统一返回 `{ body, multipart }`；
+- `src/app/routes/v1/index.js`：`authorizeV1` 对 `/v1/images/content/` 前缀跳过 Bearer（URL 本身即凭证），路由本身仍校验 HMAC + 过期；
+- 上游请求标记：`chat()` 的 params 增加 `imageEndpoint: true`，**只用于测试 mock 区分图片端点**（`/v1/chat/completions` 带 image 工具时 `imageGeneration:true` 也会置位）；`DuckClient` 不会把它写进上游 body；
+- 管理后台画廊 `POST /admin/api/images/generate` 保存后也调用 `imageCache.indexImage`，因此手工生成的图同样可被 `/v1/images/edits` 的 sha256 / dHash 命中；该路由同样设 `imageEndpoint:true`；
+- `src/openai/images.js` 已删除（被 `images-api.js` 取代），不留兼容 shim。

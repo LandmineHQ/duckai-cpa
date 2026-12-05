@@ -128,6 +128,7 @@ export function renderIntroPage({ version, config }) {
     <tr><td>POST</td><td><code>/v1/chat/completions</code></td><td>对话补全（stream / web_search / image_generation / reasoning_effort）</td></tr>
     <tr><td>POST</td><td><code>/v1/responses</code></td><td>OpenAI Responses API</td></tr>
     <tr><td>POST</td><td><code>/v1/images/generations</code></td><td>图片生成</td></tr>
+    <tr><td>POST</td><td><code>/v1/images/edits</code></td><td>图片编辑（multipart / JSON + 缓存会话复用）</td></tr>
 <tr><td>POST</td><td><code>/v1/compact</code></td><td>客户端显式上下文压缩（返回摘要 + 保留的最近消息）</td></tr>
     <tr><td>—</td><td><code>/admin/api/*</code></td><td>管理 API（adminToken）</td></tr>
   </table>

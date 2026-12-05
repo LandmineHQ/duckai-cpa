@@ -25,7 +25,9 @@ export function createV1Route({ config }) {
       ctx.log.kind = 'upstream';
       ctx.log.source = 'v1';
       ctx.log.endpoint = `${ctx.method} ${ctx.pathname}`;
-      authorizeV1(ctx);
+      // v2.70：签名图片内容 URL 自带 HMAC 凭证，不要求 Bearer API key。
+      const isSignedImageContent = ctx.pathname.startsWith('/v1/images/content/');
+      if (!isSignedImageContent) authorizeV1(ctx);
       const matched = await router.dispatch(ctx);
       if (!matched) throw notFound(`Unknown request URL: ${ctx.method} ${ctx.pathname}`);
     }

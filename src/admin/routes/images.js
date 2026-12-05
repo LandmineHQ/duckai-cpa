@@ -31,6 +31,21 @@ function ensureGallery(ctx) {
   return ctx.imageGallery;
 }
 
+/**
+ * 画廊删除后同步清理图片缓存（hash 记录、指向这些图的别名、编辑会话链）。
+ * 缓存层用的是普通表不是外键，不清理会留下命中不到画廊的悬挂记录。
+ */
+async function dropCacheEntries(ctx, ids) {
+  if (!ctx.imageCache || !Array.isArray(ids)) return;
+  for (const id of ids) {
+    try {
+      await ctx.imageCache.removeImage(id);
+    } catch {
+      // 清理失败不影响删除结果；下次编辑会因画廊记录不存在而落到 miss
+    }
+  }
+}
+
 export async function handleImagesAdmin(ctx, parts, method, route) {
   if (parts.length === 2 && parts[1] === 'presets') {
     requireMethod(ctx, ['GET', 'HEAD']);
@@ -77,6 +92,9 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
       const ids = Array.isArray(body.ids) ? body.ids.filter((id) => typeof id === 'string' && id) : [];
       if (!ids.length) throw badRequest('"ids" must be a non-empty array', 'ids', 'ids_required');
       const result = await gallery.bulkRemove(ids);
+      // 缓存层不是外键约束：画廊删除后必须同步清理 hash 记录/别名/会话链，
+      // 否则后续 edits 会命中已不存在的画廊 id。
+      await dropCacheEntries(ctx, ids);
       ctx.json(200, { ok: true, ...result });
       return;
     }
@@ -85,6 +103,7 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
       if (ctx.method === 'DELETE') {
         const deleted = await gallery.remove(id);
         if (!deleted) throw notFound(`Image "${id}" not found`, 'image_not_found');
+        await dropCacheEntries(ctx, [id]);
         ctx.json(200, { ok: true, deleted: true, id });
         return;
       }
@@ -192,6 +211,8 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
             model: resolved.id,
             messages,
             imageGeneration: true,
+            // 纯图片端点标记：只用于告诉测试 mock 走 imageBehavior，不会进入上游 body。
+            imageEndpoint: true,
             reasoningEffort: 'none',
             approxLocation: false,
             signal: ctx.signal
@@ -236,6 +257,22 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
         latencyMs
       });
       if (saved) savedItems.push(saved);
+      // v2.70：画廊产出同样进入图片缓存（供 /v1/images/edits 的 sha256 / dHash 命中）。
+      if (saved && ctx.imageCache) {
+        try {
+          await ctx.imageCache.indexImage({
+            id: saved.id,
+            b64: saved.b64,
+            model: saved.model,
+            identityId: ctx.log.identityId ?? null,
+            width: saved.width,
+            height: saved.height,
+            format: saved.format
+          });
+        } catch {
+          // 索引失败不影响画廊保存
+        }
+      }
     }
 
     ctx.recordUpstream?.({
