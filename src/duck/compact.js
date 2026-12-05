@@ -294,7 +294,7 @@ function messageText(content) {
   return '';
 }
 
-/** Messages that participate in a summary (skip reasoning-only and empty messages). */
+/** Messages that participate in a summary (skip reasoning-only messages; keep image-only ones). */
 function summarizableMessages(messages) {
   if (!Array.isArray(messages)) return [];
   const result = [];
@@ -303,10 +303,19 @@ function summarizableMessages(messages) {
     const role = typeof message.role === 'string' ? message.role : '';
     if (role === 'reasoning') continue;
     const text = messageText(message.content).trim();
-    if (!text) continue;
-    result.push({ role: role || 'user', content: text });
+    const images = Array.isArray(message.images) ? message.images.filter(Boolean) : [];
+    if (!text && !images.length) continue;
+    result.push({ role: role || 'user', content: text, ...(images.length ? { images } : {}) });
   }
   return result;
+}
+
+/** Count images across messages (summary metadata / PDF completeness). */
+export function countMessageImages(messages) {
+  return (Array.isArray(messages) ? messages : []).reduce(
+    (total, message) => total + (Array.isArray(message?.images) ? message.images.length : 0),
+    0
+  );
 }
 
 /**
@@ -317,7 +326,10 @@ function summarizableMessages(messages) {
  */
 export function serializeMessages(messages) {
   return summarizableMessages(messages)
-    .map((message) => `[${message.role}] ${message.content}`)
+    .map((message) => {
+      const imageNote = Array.isArray(message.images) && message.images.length ? `\n[图片 x${message.images.length}]` : '';
+      return `[${message.role}] ${message.content}${imageNote}`;
+    })
     .join('\n\n');
 }
 
@@ -361,13 +373,43 @@ export function buildSummaryPrompt(options = {}) {
   return lines.join('\n');
 }
 
-/** Trim a serialized transcript to the tail so the prompt fits the model input budget. */
-function fitTranscript(serialized, budget) {
-  if (typeof serialized !== 'string') return '';
-  if (serialized.length <= budget) return serialized;
-  const marker = '[...earlier conversation truncated...]\n';
-  const keep = Math.max(0, budget - marker.length);
-  return marker + serialized.slice(serialized.length - keep);
+/**
+ * Split messages into contiguous chunks that each fit the text budget.
+ * Never splits a message: a single message larger than the budget raises a structured error
+ * instead of being silently cut, so no summarized content is lost.
+ * The budget is measured on the **actual serialized transcript** (`[role] ...` prefixes and
+ * `\n\n` separators included), not on `content.length` alone.
+ * @param {Array<Record<string, any>>} messages
+ * @param {number} budget chars available for the serialized transcript of one chunk
+ * @returns {Array<Array<Record<string, any>>>}
+ */
+function chunkMessages(messages, budget) {
+  const chunks = [];
+  let current = [];
+  let currentChars = 0;
+  const tooLarge = (size) =>
+    new DuckError('a single message exceeds the summarizer input budget', {
+      status: 413,
+      type: 'summary_input_too_large',
+      code: 'summary_input_too_large',
+      retriable: false,
+      detail: { messageChars: size, budget }
+    });
+  for (const message of messages) {
+    const size = serializeMessages([message]).length;
+    if (size > budget) throw tooLarge(size);
+    // Separator between two serialized messages is `\n\n` (2 chars).
+    const added = current.length ? size + 2 : size;
+    if (current.length && currentChars + added > budget) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(message);
+    currentChars += current.length > 1 ? added : size;
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
 }
 
 function toDuckError(error, fallbackType = 'summary_failed') {
@@ -447,7 +489,10 @@ export async function summarizeMessages(client, messages, options = {}) {
   // Preferred path: Duck.ai native summarizer (POST /duckchat/v1/summarize), but only for models
   // in duck.ai's compaction allow-list (`Ce`); e.g. gpt-6-luna upstream returns
   // ERR_MODEL_UNAVAILABLE (404) because it never auto-compacts.
-  const nativeSupported = isCompactionSupported(model, { internalTier: options.internalTier === true });
+  // v2.71：原生端点只接受 {role,text}，无法理解图片；含图历史必须走带图片的聊天摘要，
+  // 不得把图片降级成 "[图片 x1]" 占位后声称已摘要。
+  const imageCount = countMessageImages(included);
+  const nativeSupported = imageCount === 0 && isCompactionSupported(model, { internalTier: options.internalTier === true });
   if (nativeSupported && typeof client.summarizeNative === 'function') {
     try {
       const native = await client.summarizeNative({
@@ -484,6 +529,8 @@ export async function summarizeMessages(client, messages, options = {}) {
         fixedCostWindowUsage: native.fixedCostWindowUsage ?? null,
         native: true,
         fallbackReason: null,
+        imageCount: 0,
+        chunks: 1,
         usage: {
           inputChars,
           outputChars,
@@ -532,11 +579,12 @@ export async function summarizeMessages(client, messages, options = {}) {
     previousVersion,
     capabilities,
     options,
-    fallbackReason: nativeSupported ? null : 'compaction_unsupported_model'
+    fallbackReason:
+      imageCount > 0 ? 'multimodal_history' : nativeSupported ? null : 'compaction_unsupported_model'
   });
 }
 
-/** Chat-completion fallback summarizer. */
+/** Chat-completion fallback summarizer (chunked for text, PDF for image-bearing history). */
 async function summarizeWithChat(client, included, context) {
   const { model, maxSummaryChars, previousSummary, previousVersion, capabilities, options, fallbackReason } = context;
   const prompt = options.systemPrompt && String(options.systemPrompt).trim()
@@ -545,62 +593,232 @@ async function summarizeWithChat(client, included, context) {
   const inputLimit = Number.isFinite(Number(options.inputCharsLimit))
     ? Math.max(1000, Math.floor(Number(options.inputCharsLimit)))
     : Math.max(1000, Number(capabilities?.maxInputChars) || 16000);
-  const serialized = serializeMessages(included);
-  const previousBlock = previousSummary ? `Existing summary (merge new information; do not repeat unchanged details):\n${previousSummary}\n\n` : '';
-  const transcriptBudget = Math.max(500, inputLimit - prompt.length - previousBlock.length - 100);
-  const transcript = fitTranscript(serialized, transcriptBudget);
-  const userContent = `${prompt}\n\n${previousBlock}Conversation to summarize:\n${transcript}`;
-  let result;
-  try {
-    result = await client.chat(
-      {
-        model,
-        messages: [{ role: 'user', content: userContent }],
-        reasoningEffort: 'none',
-        signal: options.signal
+  const imageCount = countMessageImages(included);
+
+  const runChat = async (messages) => {
+    try {
+      return await client.chat(
+        { model, messages, reasoningEffort: 'none', signal: options.signal },
+        {}
+      );
+    } catch (error) {
+      throw toDuckError(error);
+    }
+  };
+  const textOf = (result) =>
+    String(
+      typeof result === 'string'
+        ? result
+        : (result && (result.cleanContent ?? result.content ?? result.markdown ?? '')) || ''
+    ).trim();
+
+  // Image-bearing history: the native endpoint cannot see images, so send the complete history
+  // (text + real images) as a context PDF. The renderer is injected by the OpenAI layer to keep
+  // the protocol layer free of PDF dependencies.
+  if (imageCount > 0) {
+    if (typeof options.renderHistoryPdf !== 'function') {
+      throw new DuckError('image-bearing summary requires a PDF renderer', {
+        status: 503,
+        type: 'summary_image_renderer_unavailable',
+        code: 'summary_image_renderer_unavailable',
+        retriable: false,
+        detail: { imageCount }
+      });
+    }
+    const rendered = await options.renderHistoryPdf({ messages: included, imageCount });
+    const files = Array.isArray(rendered?.files) ? rendered.files.filter(Boolean) : [];
+    if (!files.length) {
+      throw new DuckError('failed to render history PDF for image summary', {
+        status: 502,
+        type: 'summary_image_incomplete',
+        code: 'summary_image_incomplete',
+        retriable: false,
+        detail: { imageCount }
+      });
+    }
+    const previousBlockForImages = previousSummary
+      ? `Existing summary (merge new information; do not repeat unchanged details):\n${previousSummary}\n\n`
+      : '';
+    const instruction = [
+      prompt,
+      previousBlockForImages.trimEnd(),
+      'The conversation is provided as an attached PDF that contains the full history and the original images.',
+      'Summarize what each image actually shows, plus the user intent and how the image relates to the discussion.',
+      'Do not claim to have seen an image whose content is not visible in the attachment; do not invent image details.'
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    const result = await runChat([{ role: 'user', content: instruction, files }]);
+    const text = textOf(result).slice(0, maxSummaryChars);
+    if (!text) {
+      throw new DuckError('summarizer returned an empty summary', { status: 502, type: 'empty_summary', retriable: true });
+    }
+    const inputChars = instruction.length + estimateChars(included);
+    return {
+      ok: true,
+      text,
+      summary: text,
+      model: (result && result.model) || model,
+      inputChars,
+      outputChars: text.length,
+      coveredMessageCount: included.length,
+      coveredPairCount: null,
+      previousSummaryUsed: Boolean(previousSummary),
+      previousSummaryVersion: previousVersion || null,
+      summaryVersion: null,
+      fixedCostWindowUsage: null,
+      native: false,
+      fallbackReason,
+      imageCount,
+      chunks: 1,
+      contextPdf: rendered?.contextPdf ?? null,
+      usage: {
+        inputChars,
+        outputChars: text.length,
+        estimatedInputTokens: estimateTokens(inputChars),
+        estimatedOutputTokens: estimateTokens(text.length)
       },
-      {}
-    );
-  } catch (error) {
-    throw toDuckError(error);
+      finishReason: (result && result.finishReason) || null
+    };
   }
-  const rawText = typeof result === 'string'
-    ? result
-    : (result && (result.cleanContent ?? result.content ?? result.markdown ?? '')) || '';
-  const text = String(rawText).trim().slice(0, maxSummaryChars);
-  if (!text) {
-    throw new DuckError('summarizer returned an empty summary', { status: 502, type: 'empty_summary', retriable: true });
+
+  const previousBlock = previousSummary
+    ? `Existing summary (merge new information; do not repeat unchanged details):\n${previousSummary}\n\n`
+    : '';
+  // v2.71：预算必须按最终 userContent 的真实长度计算。
+  // 单块场景不需要为滚动摘要预留空间（否则小 inputCharsLimit + 大 maxSummaryChars 会误判超限）；
+  // 只有确实需要多块时，才把每块滚动摘要限制在剩余预算内。
+  const blockFor = (summary) =>
+    summary ? `Existing summary (merge new information; do not repeat unchanged details):\n${summary}\n\n` : '';
+  const fixedPrefix = `${prompt}\n\n`;
+  const transcriptLabel = 'Conversation to summarize:\n';
+  const baseOverhead = fixedPrefix.length + previousBlock.length + transcriptLabel.length;
+  const wholeTranscriptChars = serializeMessages(included).length;
+  if (baseOverhead + wholeTranscriptChars <= inputLimit) {
+    const userContent = `${fixedPrefix}${previousBlock}${transcriptLabel}${serializeMessages(included)}`;
+    const result = await runChat([{ role: 'user', content: userContent }]);
+    const text = textOf(result).slice(0, maxSummaryChars);
+    if (!text) {
+      throw new DuckError('summarizer returned an empty summary', { status: 502, type: 'empty_summary', retriable: true });
+    }
+    return {
+      ok: true,
+      text,
+      summary: text,
+      model: (result && result.model) || model,
+      inputChars: userContent.length,
+      outputChars: text.length,
+      coveredMessageCount: included.length,
+      coveredPairCount: countPairs(included),
+      previousSummaryUsed: Boolean(previousSummary),
+      previousSummaryVersion: previousVersion || null,
+      summaryVersion: null,
+      fixedCostWindowUsage: null,
+      native: false,
+      fallbackReason,
+      imageCount: 0,
+      chunks: 1,
+      usage: {
+        inputChars: userContent.length,
+        outputChars: text.length,
+        estimatedInputTokens: estimateTokens(userContent.length),
+        estimatedOutputTokens: estimateTokens(text.length)
+      },
+      finishReason: (result && result.finishReason) || null
+    };
   }
-  const inputChars = userContent.length;
-  const outputChars = text.length;
+  // 多块：固定开销之外的空间在“滚动摘要”和“本块正文”之间分配。
+  // 全部给摘要把正文挤成 1 字符，全部给正文则下一块装不下摘要；取可用空间的 40% 给摘要。
+  const emptyBlockOverhead = baseOverhead + blockFor('').length;
+  const available = inputLimit - emptyBlockOverhead;
+  if (available < 200) {
+    throw new DuckError('the summarizer input budget is exhausted by the prompt', {
+      status: 413,
+      type: 'summary_input_too_large',
+      code: 'summary_input_too_large',
+      retriable: false,
+      detail: { inputCharsLimit: inputLimit, promptChars: prompt.length, previousSummaryChars: previousSummary.length }
+    });
+  }
+  const rollingBudget = Math.max(0, Math.min(maxSummaryChars, Math.floor(available * 0.4)));
+  const transcriptBudget = available - rollingBudget;
+  if (previousSummary.length > rollingBudget) {
+    // 不静默截短既有摘要：无法同时装下既有摘要与正文时显式失败。
+    throw new DuckError('the existing summary does not fit the chunked summarizer budget', {
+      status: 413,
+      type: 'summary_input_too_large',
+      code: 'summary_input_too_large',
+      retriable: false,
+      detail: {
+        inputCharsLimit: inputLimit,
+        previousSummaryChars: previousSummary.length,
+        rollingBudget,
+        transcriptBudget
+      }
+    });
+  }
+  const chunks = chunkMessages(included, transcriptBudget);
+  let rollingSummary = previousSummary;
+  let rollingVersion = previousVersion;
+  let inputChars = 0;
+  let lastResult = null;
+  for (const chunk of chunks) {
+    const transcript = serializeMessages(chunk);
+    const block = blockFor(rollingSummary);
+    const userContent = `${fixedPrefix}${block}${transcriptLabel}${transcript}`;
+    if (userContent.length > inputLimit) {
+      // 不变量：预算计算与真实序列化必须一致；不一致时宁可显式失败也不发超限请求。
+      throw new DuckError('summarizer input exceeds the configured limit', {
+        status: 413,
+        type: 'summary_input_too_large',
+        code: 'summary_input_too_large',
+        retriable: false,
+        detail: { inputCharsLimit: inputLimit, actualChars: userContent.length, chunkChars: transcript.length }
+      });
+    }
+    const result = await runChat([{ role: 'user', content: userContent }]);
+    const text = textOf(result).slice(0, maxSummaryChars);
+    if (!text) {
+      throw new DuckError('summarizer returned an empty summary', { status: 502, type: 'empty_summary', retriable: true });
+    }
+    inputChars += userContent.length;
+    // 滚动摘要必须限制在后续块的预留预算内，否则下一块会超限。
+    rollingSummary = text.slice(0, Math.max(0, rollingBudget));
+    rollingVersion = null;
+    lastResult = result;
+  }
+  const text = String(rollingSummary || '').slice(0, maxSummaryChars);
   return {
     ok: true,
     text,
     summary: text,
-    model: (result && result.model) || model,
+    model: (lastResult && lastResult.model) || model,
     inputChars,
-    outputChars,
+    outputChars: text.length,
     coveredMessageCount: included.length,
     coveredPairCount: null,
     previousSummaryUsed: Boolean(previousSummary),
     previousSummaryVersion: previousVersion || null,
-    summaryVersion: null,
+    summaryVersion: rollingVersion || null,
     fixedCostWindowUsage: null,
     native: false,
     fallbackReason,
+    imageCount: 0,
+    chunks: chunks.length,
     usage: {
       inputChars,
-      outputChars,
+      outputChars: text.length,
       estimatedInputTokens: estimateTokens(inputChars),
-      estimatedOutputTokens: estimateTokens(outputChars)
+      estimatedOutputTokens: estimateTokens(text.length)
     },
-    finishReason: (result && result.finishReason) || null
+    finishReason: (lastResult && lastResult.finishReason) || null
   };
 }
 
 export default {
   buildSummaryPrompt,
   serializeMessages,
+  countMessageImages,
   estimateChars,
   estimateTokens,
   shouldCompact,

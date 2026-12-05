@@ -4,10 +4,18 @@ import { cn } from '@/lib/utils';
 
 const ScrollArea = React.forwardRef<
   React.ElementRef<typeof ScrollAreaPrimitive.Root>,
-  React.ComponentPropsWithoutRef<typeof ScrollAreaPrimitive.Root>
->(({ className, children, ...props }, ref) => (
+  React.ComponentPropsWithoutRef<typeof ScrollAreaPrimitive.Root> & { viewportClassName?: string }
+>(({ className, viewportClassName, children, ...props }, ref) => (
   <ScrollAreaPrimitive.Root ref={ref} className={cn('relative overflow-hidden', className)} {...props}>
-    <ScrollAreaPrimitive.Viewport className="h-full w-full rounded-[inherit]">{children}</ScrollAreaPrimitive.Viewport>
+    {/**
+     * v2.71：Radix 的 Viewport 内部还有一层 Content，其内联样式是 `display: table; min-width: 100%`
+     * （用于测量 scrollWidth）。table 布局按内容撑开宽度，含连续长字符串（如 session id）时会把内容
+     * 撑到容器之外，右半边被 Root 的 overflow-hidden 裁掉。`viewportClassName` 用于在个别场景
+     * （会话列表）把 Content 改回 block，使 `min-w-0` / 换行约束生效；默认不改变全站行为。
+     */}
+    <ScrollAreaPrimitive.Viewport className={cn('h-full w-full rounded-[inherit]', viewportClassName)}>
+      {children}
+    </ScrollAreaPrimitive.Viewport>
     <ScrollBar />
     <ScrollAreaPrimitive.Corner />
   </ScrollAreaPrimitive.Root>

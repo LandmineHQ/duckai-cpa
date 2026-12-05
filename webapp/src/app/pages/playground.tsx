@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -184,7 +184,7 @@ function SessionsPanel({
   const allSelected = sessions.length > 0 && sessions.every((session) => selected[session.id]);
 
   return (
-    <div className={cn('flex min-h-0 flex-col bg-card/50', className)}>
+    <div className={cn('flex min-h-0 w-full min-w-0 flex-col overflow-hidden bg-card/50', className)}>
       <div className="space-y-2 border-b border-border/70 p-3">
         <div className="flex items-center gap-1.5">
           <Button size="sm" className="h-8 flex-1 justify-start gap-2 rounded-lg text-xs font-medium" onClick={onCreate}>
@@ -231,8 +231,11 @@ function SessionsPanel({
         </label>
       ) : null}
 
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="space-y-1 p-2">
+      <ScrollArea
+        className="min-h-0 w-full min-w-0 flex-1 overflow-hidden"
+        viewportClassName="[&>div]:!block"
+      >
+        <div className="w-full min-w-0 space-y-1 p-2">
           {loading && sessions.length === 0 ? (
             Array.from({ length: 5 }).map((_, index) => <Skeleton key={index} className="h-12 rounded-lg" />)
           ) : filteredSessions.length === 0 ? (
@@ -250,19 +253,22 @@ function SessionsPanel({
                   tabIndex={0}
                   onClick={() => onSelect(session.id)}
                   onKeyDown={(event) => {
+                    // v2.71：只处理卡片自身的键盘操作；checkbox / 菜单按钮的 Enter/Space
+                    // 不得冒泡成“打开会话”，否则会阻止其默认行为并触发双重动作。
+                    if (event.target !== event.currentTarget) return;
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault();
                       onSelect(session.id);
                     }
                   }}
                   className={cn(
-                    'group cursor-pointer rounded-xl border px-2.5 py-2 transition-colors',
+                    'group w-full min-w-0 max-w-full cursor-pointer rounded-xl border px-2.5 py-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
                     active
                       ? 'border-primary/40 bg-primary/8 shadow-2xs'
                       : 'border-transparent hover:border-border/70 hover:bg-accent/50'
                   )}
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     <input
                       type="checkbox"
                       className="h-3.5 w-3.5 shrink-0 accent-primary"
@@ -310,23 +316,25 @@ function SessionsPanel({
                       </DropdownMenuContent>
                     </DropdownMenu>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
-                    <span className="truncate font-mono">{session.model}</span>
-                    <span>·</span>
-                    <span>{session.messageCount} 条</span>
-                    <span
-                      className="font-mono text-[9px] text-muted-foreground/70"
-                      title={`会话 ID：${session.id}`}
-                      data-testid={`session-id-${session.id}`}
-                    >
-                      {session.id}
-                    </span>
+                  <div className="mt-1 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground">
+                    <span className="min-w-0 max-w-full truncate font-mono">{session.model}</span>
+                    <span className="shrink-0">·</span>
+                    <span className="shrink-0">{session.messageCount} 条</span>
                     {session.identityLabel || session.identityId ? (
-                      <span className="max-w-[84px] truncate rounded bg-primary/10 px-1 text-primary">
+                      <span className="min-w-0 max-w-[84px] truncate rounded bg-primary/10 px-1 text-primary">
                         {session.identityLabel || session.identityId}
                       </span>
                     ) : null}
-                    <span className="ml-auto shrink-0">{formatRelative(session.updatedAt)}</span>
+                    <span className="ml-auto shrink-0 whitespace-nowrap">{formatRelative(session.updatedAt)}</span>
+                  </div>
+                  {/* v2.71：会话 ID 独占一行，不与「模型 · N 条」挤同一行。
+                      block + break-all 使长 ID 按容器宽度自然换行，不会再把会话卡片撑出侧栏。 */}
+                  <div
+                    className="mt-0.5 block w-full min-w-0 max-w-full break-all font-mono text-[9px] leading-tight text-muted-foreground/70"
+                    title={`会话 ID：${session.id}`}
+                    data-testid={`session-id-${session.id}`}
+                  >
+                    {session.id}
                   </div>
                 </div>
               );
@@ -1313,14 +1321,11 @@ export function PlaygroundPage() {
     </>
   );
 
-  const summaryAnchorIndex = (() => {
-    if (!activeSummaryText) return -1;
-    const raw =
-      (activeSummary as unknown as { anchorIndex?: number } | null)?.anchorIndex ??
-      activeSummaryCount;
-    const value = Number.isFinite(raw) ? Math.trunc(raw as number) : 0;
-    return Math.max(0, Math.min(value, messages.length));
-  })();
+  /**
+   * v2.71：连接测试的摘要卡固定展示在历史消息末尾（流式草稿之前），不再按 anchorIndex
+   * 插到被覆盖消息与保留消息之间。anchorIndex 仍保留在摘要元数据中，仅用于记录覆盖范围。
+   */
+  const showSummaryCard = Boolean(activeSummaryText);
 
   const summaryCard = (
     <div
@@ -1487,7 +1492,7 @@ export function PlaygroundPage() {
                 type="button"
                 data-testid="summary-badge"
                 className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/8 px-2.5 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/15"
-                title="展开对话中压缩位置的上下文摘要折叠块"
+                title="展开消息末尾的上下文摘要"
                 onClick={focusSummaryCard}
               >
                 <Sparkles className="h-3 w-3" />
@@ -1544,13 +1549,12 @@ export function PlaygroundPage() {
         {/* Centered Reading Stream */}
         <ScrollArea className="min-h-0 flex-1">
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6 sm:px-6">
-            {summaryAnchorIndex === 0 ? summaryCard : null}
             {messagesLoading && messages.length === 0 ? (
               <div className="space-y-4 py-4">
                 <Skeleton className="ml-auto h-12 w-2/3 rounded-3xl" />
                 <Skeleton className="h-24 w-4/5 rounded-2xl" />
               </div>
-            ) : messages.length === 0 && !draft ? (
+            ) : messages.length === 0 && !draft && !showSummaryCard ? (
               <div className="flex flex-col items-center justify-center py-10 text-center sm:py-16">
                 <BrandMark className="h-12 w-12" />
                 <h2 className="mt-4 text-2xl font-semibold tracking-tight">今天有什么可以帮您？</h2>
@@ -1579,18 +1583,16 @@ export function PlaygroundPage() {
               </div>
             ) : (
               <>
-                {messages.map((message, index) => (
-                  <Fragment key={message.id}>
-                    <ChatMessageBubble
-                      message={message}
-                      retrying={retryingId === message.id}
-                      retryDisabled={activeStreaming}
-                      onRetry={(target) => void retryMessage(target)}
-                    />
-                    {summaryAnchorIndex > 0 && index === summaryAnchorIndex - 1 ? summaryCard : null}
-                  </Fragment>
+                {messages.map((message) => (
+                  <ChatMessageBubble
+                    key={message.id}
+                    message={message}
+                    retrying={retryingId === message.id}
+                    retryDisabled={activeStreaming}
+                    onRetry={(target) => void retryMessage(target)}
+                  />
                 ))}
-                {summaryAnchorIndex > messages.length ? summaryCard : null}
+                {showSummaryCard ? summaryCard : null}
                 {draft ? <ChatMessageBubble message={draft} streaming /> : null}
               </>
             )}

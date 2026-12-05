@@ -39,7 +39,8 @@ export class PdfCapacityError extends Error {
   constructor(message, detail = {}) {
     super(message);
     this.name = 'PdfCapacityError';
-    this.code = 'context_pdf_capacity_exceeded';
+    // v2.71：允许调用方显式区分“页数超限”与“图片未完整嵌入”（后者是摘要完整性问题，不是容量问题）。
+    this.code = detail.code || 'context_pdf_capacity_exceeded';
     this.detail = detail;
   }
 }
@@ -165,7 +166,13 @@ function imageBytes(image) {
  * @param {{messages: any[], maxPages?: number, title?: string, images?: any[]}} options
  * @returns {Promise<{buffer: Buffer, pages: number, textChars: number, imageCount: number}>}
  */
-export async function createContextPdf({ messages = [], maxPages = MAX_PAGES_DEFAULT, title = 'DuckAI context', images = null } = {}) {
+export async function createContextPdf({
+  messages = [],
+  maxPages = MAX_PAGES_DEFAULT,
+  title = 'DuckAI context',
+  images = null,
+  strictImages = false
+} = {}) {
   const fontInfo = readFont();
   const lines = transcriptLines(messages);
   const allText = lines.join('\n');
@@ -238,14 +245,45 @@ export async function createContextPdf({ messages = [], maxPages = MAX_PAGES_DEF
   let embedded = 0;
   for (const image of imageList) {
     const data = imageBytes(image);
-    if (!data) continue;
+    if (!data) {
+      // v2.71：摘要路径必须证明每张图都进入了 PDF，不能静默生成“看起来有图”的文本占位。
+      if (strictImages) {
+        throw new PdfCapacityError('image could not be decoded for the context PDF', {
+          reason: 'image_decode_failed',
+          code: 'summary_image_incomplete',
+          textChars: allText.length,
+          imageCount: imageList.length
+        });
+      }
+      continue;
+    }
     let embeddedImage;
     try {
       const format = data.format === 'jpg' ? 'jpeg' : data.format;
       if (format === 'png') embeddedImage = await doc.embedPng(data.bytes);
       else if (format === 'jpeg' || format === 'jpg') embeddedImage = await doc.embedJpg(data.bytes);
-      else continue;
-    } catch {
+      else {
+        if (strictImages) {
+          throw new PdfCapacityError(`unsupported image format for the context PDF: ${format}`, {
+            reason: 'image_format_unsupported',
+            format,
+            code: 'summary_image_incomplete',
+            textChars: allText.length,
+            imageCount: imageList.length
+          });
+        }
+        continue;
+      }
+    } catch (error) {
+      if (strictImages) {
+        if (error instanceof PdfCapacityError) throw error;
+        throw new PdfCapacityError('image embedding failed for the context PDF', {
+          reason: 'image_embed_failed',
+          code: 'summary_image_incomplete',
+          textChars: allText.length,
+          imageCount: imageList.length
+        });
+      }
       continue;
     }
     if (pageCount >= maxPages) {
@@ -269,6 +307,14 @@ export async function createContextPdf({ messages = [], maxPages = MAX_PAGES_DEF
   }
 
   const buffer = Buffer.from(await doc.save());
+  if (strictImages && embedded !== imageList.length) {
+    throw new PdfCapacityError('not every image was embedded in the context PDF', {
+      reason: 'image_count_mismatch',
+      code: 'summary_image_incomplete',
+      expectedImages: imageList.length,
+      embeddedImages: embedded
+    });
+  }
   return { buffer, pages: pageCount, textChars: allText.length, imageCount: embedded };
 }
 

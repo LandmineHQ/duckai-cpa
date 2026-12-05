@@ -274,7 +274,7 @@ test('compact 前端：模型上下文行、手动压缩 loading/成功、summar
     await env.waitForTestId('summary-badge');
     assert.match(env.byTestId('summary-badge').textContent || '', /已压缩 · 覆盖 3 条/, 'summary 徽章应显示覆盖条数');
 
-    // v2.12：头部徽章联动展开消息流顶部摘要折叠块
+    // v2.12：头部徽章联动展开消息末尾的摘要折叠块（v2.71 起固定在历史末尾）
     env.click(env.byTestId('summary-badge'));
     await env.waitForTestId('summary-card-body');
     assert.ok((env.byTestId('summary-card-text').textContent || '').includes(SUMMARY_TEXT));
