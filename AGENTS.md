@@ -27,7 +27,14 @@ node scripts/page-check.mjs --admin-token <ADMIN> --api-key <KEY>   # 对真实�
 node scripts/smoke.js --mock --search
 node scripts/live-check.mjs            # 真实上游（消耗匿名额度，先确认）
 node scripts/proxy-live-check.mjs --with-proxy
+node scripts/probe-websearch.mjs      # 真实上游：只验证 metadata.toolChoice.WebSearch 形状 + citations 字段填充率（1 次额度）
+node scripts/probe-tools-search.mjs   # 真实上游：/v1/tools/search 全链路（runDuckSearch → results[]）+ need_content 本地抓取（1 次额度）
 ```
+
+两支 `probe-*.mjs` 是 v2.71 的人工验收工具，**不在 `npm test` 里**：它们会消耗 duck.ai 匿名额度，跑前先问用户。
+直连出口被 `451 ERR_COUNTRY_NOT_SUPPORTED` 拒绝，因此必须走代理；Node 的 `fetch` **不读** `HTTP_PROXY`/`HTTPS_PROXY`，
+两支探针都显式把 `PROBE_PROXY`（默认 `http://127.0.0.1:10808`）传给 `DuckClient` 的 `config.proxy`。
+实测结论见 `docs/ACCEPTANCE.md` §2.69.5。
 
 **测试铁律**
 
@@ -71,7 +78,7 @@ src/index.js         启动装配（配置、身份池、Sync 服务、配对、
 webapp/src/app/      React 控制台（pages/、components/、lib/）
 web/                 构建产物（不要手改；由 build:web 生成）
 tests/               node:test（321→353）；tests/helpers/ 有 mock DuckClient / mock Sync 服务
-scripts/             build-check / page-check / smoke / live-check / proxy-live-check
+scripts/             build-check / page-check / smoke / live-check / proxy-live-check / probe-websearch / probe-tools-search
 docs/                见 §10 索引
 data/                运行时数据（不入库；含敏感文件）
 ```

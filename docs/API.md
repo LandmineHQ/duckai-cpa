@@ -1452,9 +1452,11 @@ DeepSeek 的检索类客户端（如 `deepseek-search` 插件）按 `{base}{pref
 
 `rerank_score` / `authority` **不返回**。duck.ai 的 citation 没有排序分数与权威度，填 0 或编造会误导调用方；DeepSeek 插件对「整批缺失」有内置处理，省略是安全契约。
 
+**`results[]` 的顺序以「正文实际引用」优先。** 上游 `citations` 一次返回的候选常远超 `count`（实测：10 条候选中模型只引用了 5 条），若按上游顺序截断会把被引用的靠后条目丢掉。因此实现先用 `orderSourcesForResults(sources, citations)` 把 `result.citations`（按正文 `CITATION_MARKER_RE` 出现顺序）排到前面，未引用的候选随后补齐，再做 `count` 截断。实测该项修复把 `summary` 填充率从 2/5 提升到 5/5。
+
 `need_content:true` 时单条抓取失败不影响整体：该条 `content:""` + `fetch_error`（如 `upstream_fetch_failed` / `response_too_large` / `url_forbidden`），其余正常返回。并发上限 `webTools.contentConcurrency`（默认 3）。
 
-**联网是显式启用的。** `/v1/tools/search` 会向上游发 `metadata.toolChoice.WebSearch = true`（依据 `docs/PROTOCOL.md` §4.3 的真实抓包：该字段触发 `tool-call(WebSearch)` → `tool-result(citations)` → `source` 事件序列）。提示词只用于约束「必须检索」与输出摘要 JSON 的格式，不是联网的唯一驱动力。
+**联网是显式启用的。** `/v1/tools/search` 会向上游发 `metadata.toolChoice.WebSearch = true`。该形状已于 2026-12-05 在真实上游验证：`canUseTools=true`、`toolCalls=1 ["WebSearch"]`、`toolResults=1`、`sources=5`，未报 4xx（更早的依据是 `docs/PROTOCOL.md` §4.3 的抓包，见 `docs/ACCEPTANCE.md` §2.69.5）。提示词只用于约束「必须检索」与输出摘要 JSON 的格式，不是联网的唯一驱动力。
 
 错误码：
 
