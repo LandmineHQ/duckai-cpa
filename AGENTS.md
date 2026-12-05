@@ -56,6 +56,13 @@ src/duck/            duck.ai 协议层（唯一允许直接访问上游的地方
   pairing.js         Sync 配对状态机（host/scanner、continuation 消息、恢复码交换）
   compact.js         压缩语义（白名单、pair/activation、markers、原生 /summarize）
   proxy.js           HTTP/HTTPS/SOCKS 代理（undici ProxyAgent / socks Agent）
+  contract.js        上游 `/duckchat/v1/chat` 请求体/头严格校验（★ toolChoice 允许 GenerateImage/WebSearch）
+src/web-tools/       DeepSeek 兼容的 /v1/tools/* 实现（v2.71）
+  params.js          search/fetch 参数校验（中文消息带范围）
+  url-policy.js      Fetch 的 SSRF 策略（IPv4/IPv6 全段 + 重定向逐跳复核）
+  fetch-document.js  本地抓取：redirect manual + maxBytes + charset 嗅探 + Readability/Turndown
+  search-provider.js citations → DeepSeek results[]，摘要 JSON 提取，need_content 并发抓取
+  index.js           handleSearch / handleFetch（无状态，不写 history/responses/PDF）
 src/openai/          OpenAI 兼容层（chat.js/responses.js/images.js/models.js/compact.js/errors.js）
 src/admin/           管理 API（routes.js 总路由、sessions.js 连接测试会话、pairing.js、sync-devices.js、
                      identity-routes.js、identity-pool-routes.js、subscriptions.js、chat-summaries.js）

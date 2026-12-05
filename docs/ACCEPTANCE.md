@@ -1604,3 +1604,66 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
   响应中的 `size_requested` / `aspect_ratio` / `quality` 是回显，不是保证值。
 - `output_format:"webp"` 无编码器，保留上游原格式。
 - `response_format:"url"` 的签名 URL 未做 CDN 级缓存穿透测试（`Cache-Control: private, max-age=300`）。
+
+## 2.69 v2.71 DeepSeek Search & Fetch + 显式 web_search（2026-12-05）
+
+### 2.69.1 新增端点
+
+| 端点 | 实现 | 是否请求 upstream |
+| --- | --- | --- |
+| `POST /v1/tools/search` | 单轮 `DuckClient.chat` + 显式 `metadata.toolChoice.WebSearch`，`citations` → DeepSeek `results[]` | 是（1 次，走身份池与 rps=1 队列） |
+| `POST /v1/tools/fetch` | 网关本地 GET + 逐跳 SSRF 校验 + Readability + Turndown | **否** |
+
+两者都无状态：不写 `history` / `responses` / `conversation_state` / `context_pdfs`，不注入客户端工具协议。
+
+### 2.69.2 关键修复：`contract.js` 曾拦截合法的 `WebSearch`
+
+排查中发现 `src/duck/contract.js` 的 `ALLOWED_TOOL_CHOICE_KEYS` 只允许 `GenerateImage`，任何 `metadata.toolChoice.WebSearch` 都会在发出前被抛 `DuckContractError`（`forbidden body.metadata.toolChoice.WebSearch`）。这与协议文档直接矛盾：
+
+| 证据 | 结论 |
+| --- | --- |
+| `docs/PROTOCOL.md` §4.3「联网搜索（`metadata.toolChoice:{"WebSearch":true}`）」+ 2026-11-01 真实抓包事件序列 | 该字段是**上游真实支持的搜索触发方式** |
+| `docs/PROTOCOL.md` §3.3 字段表 | `metadata.toolChoice` 形如 `{"WebSearch":true}` / `{"GenerateImage":true}` |
+| `docs/DUCKAI-FEATURE-MAP.md` §源码依据 2 | `toolChoice` 只接受内置工具名，非内置名被静默忽略 |
+| `docs/PROTOCOL-ERRORS.md` §8.2 | v2.35 移除它的真实原因**只是续传判 `incompatible`**，不是上游拒绝 |
+
+即：v2.35 为规避续传问题，把合法字段一并封了。本版本按协议文档放开。
+
+### 2.69.3 变更清单
+
+- `src/duck/index.js`：`chat()` 的 `toolChoice` 增加 `if (params.webSearch) toolChoice.WebSearch = true`；
+- `src/duck/contract.js`：`ALLOWED_TOOL_CHOICE_KEYS` 加入 `'WebSearch'`（仍拒绝 `MyCustomTool` 等非内置名）；头注释更新；
+- `src/config.js`：新增 `webTools` 配置段 + `normalizeWebToolsConfig`；`ADMIN_EDITABLE_PATHS` 加 `webTools.searchModel`；
+- `src/web-tools/params.js`：参数校验（中文消息带范围）；
+- `src/web-tools/url-policy.js`：SSRF 策略（IPv4/IPv6 全段 + IPv4-mapped + 逐跳重定向复核）；
+- `src/web-tools/fetch-document.js`：抓取 + 转换（`redirect:'manual'`、流式 `maxBytes`、charset 嗅探、Readability 失败回退 body）；
+- `src/web-tools/search-provider.js`：`citations` → `results[]` 映射、摘要 JSON 提取、并发 `need_content`；
+- `src/web-tools/index.js` + `src/app/routes/v1/tools.js`：handler 与路由注册。
+
+### 2.69.4 已验证（离线）
+
+| 命令 | 结果 |
+| --- | --- |
+| `node --test --test-isolation=none tests/deepseek-tools.test.js` | **31 / 31 PASS** |
+| `node --test --test-isolation=none tests/duck-client.test.js tests/duck-contract-and-pdf.test.js` | **19 / 19 PASS**（含新增「未请求时不注入」「两 toolChoice 共存」） |
+| `node --test --test-isolation=none tests/continuation-v235.test.js` | **3 / 3 PASS**（含新增「首轮带 toolChoice、续传剥掉 metadata」） |
+| `npm run build:web` | 成功（`web/assets/index-ZpXUFaQJ.js` 851.85 kB） |
+| `node scripts/build-check.mjs` | **16 passed, 0 failed** |
+| `npm test` | **657 / 657 PASS，fail 0**（duration 313.99 s） |
+
+覆盖点：参数全范围错误码、401、`tool_disabled`、`model_not_supported`（含可用模型清单）、`citations` 映射与去重、`count` 截断、空 `citations`、摘要 JSON 非法时留空、`need_content` 抓取与单条失败降级、HTML→Markdown、纯文本、逐跳重定向、重定向超限、非 2xx、429 + `Retry-After`、`maxBytes`、`maxContentChars` 截断、不支持内容类型、默认拒绝内网（SSRF）、IPv4/IPv6 地址段判定。
+
+### 2.69.5 未验证（BLOCKED）
+
+- **真实上游 `live-check` 未运行**：会消耗匿名额度，需用户显式确认。
+- 因此以下均未在真实 `duck.ai` 上确认：
+  - `metadata.toolChoice.WebSearch = true` 的真实返回（形状取自 `docs/PROTOCOL.md` §4.3 的既有抓包，非本次实测）；
+  - `citations` 的真实条数与 `published` 字段填充率；
+  - 模型是否稳定按提示词输出末尾摘要 JSON（解析失败时 `summary:""`，功能可用但不完整）。
+- Fetch 端的 `allowPrivateNetwork:false` 默认值只做了单元验证；未在真实公网页面（含 Cloudflare 挑战页、JS 渲染站点）上测过 Readability 抽取质量。
+
+### 2.69.6 全量回归
+
+`npm test`（`--test-isolation=none --test-concurrency=1`）：**657 / 657 PASS，fail 0**，duration 313.99 s。
+
+基线 623（`ce2c877`），本次新增 34 例：`tests/deepseek-tools.test.js` 31 例 + `duck-client.test.js` 2 例（未请求时不注入 / 两 toolChoice 共存）+ `continuation-v235.test.js` 1 例（首轮带 toolChoice、续传剥掉 metadata）。

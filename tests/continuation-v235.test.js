@@ -100,8 +100,8 @@ test('continuation：审批回放格式与浏览器一致（无 metadata/durable
     const first = chatCalls[0].body;
     const second = chatCalls[1].body;
 
-    // 首次请求：不再强制 WebSearch toolChoice
-    assert.equal(first.metadata, undefined, '不应带 metadata.toolChoice');
+    // 首次请求：本用例未请求 webSearch，因此不带 metadata.toolChoice
+    assert.equal(first.metadata, undefined, '未请求 webSearch 时不应带 metadata.toolChoice');
     assert.equal(first.canUseTools, true);
     // 定位开关开启时初始发 null（允许上游询问），审批通过后才发 true\n    assert.equal(first.canUseApproxLocation, null, '定位开关开启时初始应为 null');
     assert.equal(first.canShowGreeting, true);
@@ -123,6 +123,40 @@ test('continuation：审批回放格式与浏览器一致（无 metadata/durable
     assert.equal(second.currentAssistant.parts[0].id, 'rs_test_1');
 
     assert.ok(result.content.length > 0, '续传后的文本应合并进结果');
+  } finally {
+    mock.restore();
+  }
+});
+
+test('continuation：显式 webSearch 只在首轮带 toolChoice，续传请求剥掉 metadata', async () => {
+  let chatCount = 0;
+  const routes = (call) => {
+    if (call.pathname === '/') return new Response(PAGE_HTML, { status: 200, headers: { 'content-type': 'text/html' } });
+    if (call.pathname === '/duckchat/v1/status') {
+      return textResponse('{"status":"0","secondaryStatus":"0","statusV2":0,"grant":null}', { 'x-vqd-hash-1': CHALLENGE_B64 });
+    }
+    if (call.pathname === '/duckchat/v1/capabilities') return textResponse('{"accessLevel":"public","flags":{}}');
+    if (call.pathname === '/duckchat/v1/chat') {
+      chatCount += 1;
+      return sseResponse(chatCount === 1 ? APPROVAL_SSE : TEXT_SSE);
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const mock = installFetchMock(routes);
+  try {
+    const client = makeClient();
+    await client.init();
+    await client.chat(
+      { model: 'gpt-6-luna', messages: [{ role: 'user', content: '今天天气怎么样？' }], webSearch: true },
+      { onTextDelta() {} }
+    );
+    const chatCalls = mock.calls.filter((call) => call.pathname === '/duckchat/v1/chat');
+    assert.equal(chatCalls.length, 2, '应发生一次 continuation 重发');
+
+    // v2.71：首轮显式启用 WebSearch（docs/PROTOCOL.md §4.3 真实抓包形状）
+    assert.deepEqual(chatCalls[0].body.metadata, { toolChoice: { WebSearch: true } });
+    // 续传仍必须与浏览器一致：不带 metadata（否则 409 incompatible）
+    assert.equal(chatCalls[1].body.metadata, undefined, '续传不得带 metadata.toolChoice');
   } finally {
     mock.restore();
   }

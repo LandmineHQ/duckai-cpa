@@ -56,8 +56,18 @@ test('contract：合法初始体 / generated-image 三件套 / continuation 校�
   assert.equal(extraField.ok, false);
   assert.ok(extraField.errors.some((e) => e.includes('style')));
 
+  // v2.71：WebSearch 是合法内置 toolChoice（docs/PROTOCOL.md §4.3 真实抓包）
   const wsChoice = validateDuckChatBody(validBody({ metadata: { toolChoice: { WebSearch: true } } }));
-  assert.equal(wsChoice.ok, false);
+  assert.equal(wsChoice.ok, true);
+  // 但非内置工具名仍被拒绝
+  const customChoice = validateDuckChatBody(validBody({ metadata: { toolChoice: { MyCustomTool: true } } }));
+  assert.equal(customChoice.ok, false);
+  assert.ok(customChoice.errors.some((e) => e.includes('MyCustomTool')));
+  // 两者可共存
+  assert.equal(
+    validateDuckChatBody(validBody({ metadata: { toolChoice: { WebSearch: true, GenerateImage: true } } })).ok,
+    true
+  );
 
   // 缺失必需字段被拒绝
   const missingGreeting = validBody();

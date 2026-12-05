@@ -1029,9 +1029,14 @@ export class DuckClient {
     const systemPromptMode = params.systemPromptMode || this.systemPromptMode;
 
     const toolChoice = {};
-    // 2026-11-04：显式 toolChoice.WebSearch 会让上游把该流标记为不可续传（天气的 LocationPrompt
-    // 审批会 409 continuation-restart-required: incompatible）。浏览器默认只发 canUseTools:true，
-    // 模型会自行决定是否联网搜索（实测无 toolChoice 仍会返回 sources / url_citation）。
+    // v2.71：`webSearch:true` 显式注入 metadata.toolChoice.WebSearch。
+    // 历史：v2.35 曾刻意移除该注入——显式 toolChoice 会让带 LocationPrompt 审批的
+    // 天气类会话走 409 continuation-restart-required: incompatible（见下方 continuation 分支）。
+    // 但「仅发 canUseTools:true、让模型自行决定是否联网」无法保证一定检索，调用方
+    // （/v1/tools/search、声明 web_search 工具的 chat/responses）需要确定性行为，故恢复注入。
+    // 风险已被隔离：continuation 的 nextBody 与 fallbackBody 都会 delete metadata，
+    // 显式 toolChoice 只作用于首轮 --- 而 /v1/tools/search 本身就是无状态单轮。
+    if (params.webSearch) toolChoice.WebSearch = true;
     // 图片生成仍保留 GenerateImage（这是图片接口的显式意图）。
     if (params.imageGeneration) toolChoice.GenerateImage = true;
 
