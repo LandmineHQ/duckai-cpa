@@ -164,6 +164,7 @@ export class MockDuckClient {
     this.calls.summarize.push({ request, at: Date.now() });
     const queued = this._summarizeQueue.shift();
     const behavior = queued ? { ...this.summarizeBehavior, ...queued } : this.summarizeBehavior;
+    if (behavior.delayMs > 0) await sleep(behavior.delayMs);
     if (behavior.error) throw behavior.error;
     return {
       ok: true,

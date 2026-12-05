@@ -86,7 +86,9 @@ import {
   stripSpillInstruction,
   sanitizeFileMetadata
 } from './context-spill.js';
-import { assembleContextMessages } from '../app/session/context-assembly.js';
+import { assembleContextMessages, createContextRetryBuilder } from '../app/session/context-assembly.js';
+import { canReuseUpstreamPrefix, planContextMemory } from '../app/session/context-planning.js';
+import { resolveEffectiveToolset } from './tool-registry.js';
 import {
   applySessionLogFields,
   loadAuthoritativeState,
@@ -530,12 +532,23 @@ export async function handleResponses(req, res, ctx) {
     { param: 'reasoning.effort' }
   );
   const flags = resolveToolFlags(ctx.config, resolved.model, body);
-  // v2.44：客户端工具（Responses 形状自动归一化）
-  const clientTools =
-    ctx.config?.tools?.clientFunctionCalling?.enabled === false ? [] : normalizeToolDefinitions(body.tools);
+  // v2.44：客户端工具（Responses 形状自动归一化）。
+  // v2.66：统一工具集解析 —— `tools` 省略时继承上一轮（含 previous_response_id 链/会话状态），
+  // `tools: []` 显式清空；旧定义无法恢复时 409，不静默当成无工具。
+  const previousToolsHash = previousRecord?.toolsHash || conversationState?.toolsHash || null;
+  const toolset = await resolveEffectiveToolset({
+    rawTools: body.tools,
+    toolsProvided: body.tools !== undefined,
+    enabled: ctx.config?.tools?.clientFunctionCalling?.enabled !== false,
+    previousToolsHash,
+    lookupToolset: responseStore?.enabled ? (hash) => responseStore.getToolset(hash) : null,
+    param: 'tools'
+  });
+  const clientTools = toolset.tools;
   if (clientTools.length) ctx.log.clientTools = clientTools.map((tool) => tool.name);
+  ctx.log.toolsetSource = toolset.source;
   const useClientToolsPdf = clientTools.length > 0 && ctx.config?.context?.pdfSpill?.enabled !== false;
-  const toolsHash = crypto.createHash('sha1').update(JSON.stringify(clientTools)).digest('hex');
+  const toolsHash = toolset.toolsHash;
 
   let systemPrompt;
   if (previousRecord && typeof body.instructions !== 'string') {
@@ -549,21 +562,15 @@ export async function handleResponses(req, res, ctx) {
   }
 
   const pdfSpillConfig = ctx.config?.context?.pdfSpill || {};
-  const chainedChars =
-    chainedConversation.reduce((sum, message) => sum + String(message.content || '').length, 0) +
-    String(systemPrompt || '').length;
-  const pdfSpillPlanned =
-    pdfSpillConfig.enabled !== false &&
-    chainedConversation.length > 1 &&
-    chainedChars > (Number(pdfSpillConfig.inputCharLimit) || 20000);
-
-  const reusablePrefix =
-    !manualCompaction &&
-    previousRecord &&
-    Array.isArray(previousRecord.upstream) &&
-    previousRecord.upstream.length > 0 &&
-    previousRecord.toolsHash === toolsHash &&
-    (previousRecord.systemPrompt || '') === (systemPrompt || '');
+  const reusablePrefixCheck = canReuseUpstreamPrefix({
+    previousRecord: manualCompaction ? null : previousRecord,
+    toolsHash,
+    systemPrompt,
+    manualCompaction,
+    clientTools
+  });
+  const reusablePrefix = reusablePrefixCheck.reuse;
+  if (!reusablePrefix) ctx.log.prefixReuseReason = reusablePrefixCheck.reason;
   const pdfScope = pdfScopeKey({
     kind: 'responses',
     sessionKey: conversationSessionKey || ctx.sessionKey || ctx.conversationKey || null,
@@ -571,35 +578,36 @@ export async function handleResponses(req, res, ctx) {
     model: resolved.id,
     conversation: chainedConversation
   });
-  let pdfState = null;
-  let pdfReuse = false;
-  let pdfHot = null;
+  let compressionPdf = null;
+  if (
+    !reusablePrefix &&
+    !manualCompaction?.contextPdfState &&
+    conversationState?.compression &&
+    conversationState.contextPdfScope &&
+    responseStore?.enabled
+  ) {
+    compressionPdf = await responseStore.getContextPdf(conversationState.contextPdfScope);
+  }
+  let scopedPdf = null;
   if (!reusablePrefix && pdfSpillConfig.enabled !== false && responseStore?.enabled) {
-    pdfState = await responseStore.getContextPdf(pdfScope);
-    if (
-      pdfState &&
-      pdfState.coveredCount <= chainedConversation.length &&
-      pdfState.coveredHash === hashConversationPrefix(chainedConversation.slice(0, pdfState.coveredCount))
-    ) {
-      const hot = chainedConversation.slice(pdfState.coveredCount);
-      if (messageTextChars(hot) + String(systemPrompt || '').length <= (Number(pdfSpillConfig.inputCharLimit) || 20000)) {
-        pdfReuse = true;
-        pdfHot = hot;
-      }
-    }
+    scopedPdf = await responseStore.getContextPdf(pdfScope);
   }
-  if (manualCompaction) {
-    pdfState = manualCompaction.contextPdfState || null;
-    pdfReuse = Boolean(pdfState);
-    pdfHot = chainedConversation;
-  } else if (!reusablePrefix && conversationState?.compression && conversationState.contextPdfScope && responseStore?.enabled) {
-    const statePdf = await responseStore.getContextPdf(conversationState.contextPdfScope);
-    if (statePdf) {
-      pdfState = statePdf;
-      pdfReuse = true;
-      pdfHot = chainedConversation;
-    }
-  }
+  const memoryPlan = planContextMemory({
+    conversation: chainedConversation,
+    systemPrompt,
+    promptChars: chainedConversation.reduce((sum, message) => sum + String(message.content || '').length, 0),
+    pdfSpillConfig,
+    storedPdf: scopedPdf,
+    compressionPdf,
+    manualCompaction,
+    allowPrefixReuse: reusablePrefix,
+    kind: 'responses'
+  });
+  const pdfState = memoryPlan.storedPdf;
+  const pdfReuse = memoryPlan.pdfReuse;
+  const pdfHot = memoryPlan.pdfHot;
+  const pdfSpillPlanned = memoryPlan.pdfSpillPlanned;
+  if (memoryPlan.reason) ctx.log.memoryPlan = memoryPlan.reason;
   let canonicalConversation;
   let duckMessages;
   if (reusablePrefix) {
@@ -617,9 +625,6 @@ export async function handleResponses(req, res, ctx) {
     if (guarded.trimmed) ctx.log.contextTrimmed = true;
     canonicalConversation = guarded.messages;
     let upstreamMessages = guarded.messages;
-    if (clientTools.length && !useClientToolsPdf) {
-      upstreamMessages = injectProtocolIntoFirstUser(guarded.messages, buildToolProtocol(clientTools));
-    }
     duckMessages = buildDuckMessages({
       systemPrompt,
       conversation: upstreamMessages,
@@ -639,6 +644,7 @@ export async function handleResponses(req, res, ctx) {
     conversation: chainedConversation,
     historyMessages: canonicalConversation,
     clientTools,
+    toolsHash,
     pdfSpillConfig,
     inputCharLimit: Number(pdfSpillConfig.inputCharLimit) || 20000,
     scopeKey: pdfScope,
@@ -646,6 +652,8 @@ export async function handleResponses(req, res, ctx) {
     storedPdf: pdfState,
     reuseStoredPdf: pdfReuse,
     useClientToolsPdf,
+    storedToolsPdf: toolset.storedPdf,
+    preserveExistingDelivery: reusablePrefix,
     conversationChain: ctx.log.conversationChain,
     compression: manualCompaction?.compression || null,
     logger: ctx.logger
@@ -709,6 +717,29 @@ export async function handleResponses(req, res, ctx) {
     storeResponse,
     responseStore
   };
+  // v2.66：context-limit 重试重用同一装配流水线，第二次请求仍必须恰好交付一种工具协议。
+  params.rebuildRetry = createContextRetryBuilder({
+    ctx,
+    params,
+    baseInput: {
+      kind: 'responses',
+      clientTools,
+      toolsHash,
+      pdfSpillConfig,
+      inputCharLimit: Number(pdfSpillConfig.inputCharLimit) || 20000,
+      scopeKey: pdfScope,
+      responseStore,
+      useClientToolsPdf,
+      storedToolsPdf: toolset.storedPdf,
+      conversationChain: 'context-retry',
+      compression: manualCompaction?.compression || null,
+      logger: ctx.logger
+    },
+    buildMessages: buildDuckMessages,
+    systemPrompt,
+    promptMode: ctx.config?.prompts?.mode,
+    conversation: canonicalConversation
+  });
 
   const payload = stream ? await streamResponse(ctx, params) : await completeResponse(ctx, params);
   if (payload && storeResponse && responseStore && responseStore.enabled !== false && !ephemeralRequest) {
@@ -719,7 +750,7 @@ export async function handleResponses(req, res, ctx) {
       model: params.resolved.id,
       systemPrompt,
       conversation: canonicalConversation,
-      upstream: duckMessages,
+      upstream: params.upstreamMessages || duckMessages,
       toolsHash,
       output: payload.output
     });
@@ -758,7 +789,7 @@ export async function handleResponses(req, res, ctx) {
           mode: 'responses',
           systemPrompt,
           canonical: canonicalFinal,
-          upstream: [...duckMessages, ...assistantCanonical],
+          upstream: [...(params.upstreamMessages || duckMessages), ...assistantCanonical],
           toolsHash,
           compression: manualCompaction?.compression || conversationState?.compression || null,
           contextPdfScope: manualCompaction?.scopeKey || conversationState?.contextPdfScope || null,
@@ -827,15 +858,17 @@ async function collectResponse(ctx, params, { enableNonStreamKeepalive = false, 
     handlers,
     enableNonStreamKeepalive,
     onUpstreamAccepted,
-    buildRetryDuckMessages: (guardedMessages) => {
-      const built = buildDuckMessages({
-        systemPrompt: params.systemPrompt,
-        conversation: guardedMessages,
-        promptMode: ctx.config?.prompts?.mode
-      });
-      params.duckMessages = built;
-      return built;
-    }
+    buildRetryDuckMessages: params.rebuildRetry
+      ? (guardedMessages) => params.rebuildRetry(guardedMessages)
+      : (guardedMessages) => {
+          const built = buildDuckMessages({
+            systemPrompt: params.systemPrompt,
+            conversation: guardedMessages,
+            promptMode: ctx.config?.prompts?.mode
+          });
+          params.duckMessages = built;
+          return built;
+        }
   });
   if (finalDuckMessages) params.duckMessages = finalDuckMessages;
 
@@ -1427,6 +1460,10 @@ async function streamResponse(ctx, params) {
       ctx.callUpstream(taskFor(params.duckMessages), {
         model,
         onContextLimitRetry: () => {
+          if (typeof params.rebuildRetry === 'function') {
+            ctx.log.contextTrimmed = true;
+            return params.rebuildRetry().then((messages) => taskFor(messages));
+          }
           const guarded = guardConversation(params.conversation, params.systemPrompt, {
             ...(ctx.config?.context || {}),
             aggressive: true

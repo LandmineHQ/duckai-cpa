@@ -18,6 +18,8 @@ const LINE_HEIGHT = 6;
 const LINES_PER_PAGE = 128;
 const MAX_PAGES_DEFAULT = 15;
 const TOOLS_PDF_MAX_PAGES_DEFAULT = 4;
+// v2.66：工具 PDF 渲染器版本；模板变化时必须递增，使旧缓存失效。
+const TOOLS_PDF_RENDERER_VERSION = 'tools-pdf-v3';
 const TOOLS_PDF_CACHE_LIMIT = 64;
 const toolsPdfCache = new Map();
 
@@ -271,7 +273,7 @@ export async function createContextPdf({ messages = [], maxPages = MAX_PAGES_DEF
 }
 
 /** v2.50 / v3：独立的 client tools 说明 PDF（支持多页 + SHA1 LRU 缓存 + CJK 检查）。 */
-export async function createToolsPdf({ toolProtocol = '', toolNames = [], maxPages = TOOLS_PDF_MAX_PAGES_DEFAULT, includeContext = true } = {}) {
+export async function createToolsPdf({ toolProtocol = '', toolNames = [], maxPages = TOOLS_PDF_MAX_PAGES_DEFAULT } = {}) {
   const effectiveMaxPages = Number.isFinite(Number(maxPages))
     ? Math.max(1, Math.min(MAX_PAGES_DEFAULT, Math.trunc(Number(maxPages))))
     : TOOLS_PDF_MAX_PAGES_DEFAULT;
@@ -283,9 +285,8 @@ export async function createToolsPdf({ toolProtocol = '', toolNames = [], maxPag
     'CLIENT TOOLS / 客户端工具说明',
     '',
     '本 PDF 说明本次会话可用的客户端工具。',
-    ...(includeContext
-      ? ['另一个 PDF（context）是会话历史上下文。', '请读取 context PDF 的全部页面，不要只读第一页/摘要。']
-      : ['本次没有单独的 context PDF；历史上下文在对话文本中。', '请阅读本 PDF 后按需调用工具。']),
+    '若同轮还附有 conversation-context.pdf（会话历史上下文），请读取其全部页面，不要只读第一页/摘要。',
+    '若没有 context PDF，历史上下文在对话文本中。',
     ''
   ];
   if (toolNames.length) lines.push('可用工具：' + toolNames.join(', '));
@@ -350,10 +351,11 @@ export async function createToolsPdf({ toolProtocol = '', toolNames = [], maxPag
  * 确定性缓存版 client-tools.pdf 生成器：避免同一 tools 定义跨轮次重复跑 fontkit 子集化。
  * @returns {Promise<{buffer: Buffer, b64: string, bytes: number, pages: number, textChars: number, text: string, cached: boolean}>}
  */
-export async function getOrCreateToolsPdf({ toolProtocol = '', toolNames = [], maxPages = TOOLS_PDF_MAX_PAGES_DEFAULT, includeContext = true } = {}) {
+export async function getOrCreateToolsPdf({ toolProtocol = '', toolNames = [], maxPages = TOOLS_PDF_MAX_PAGES_DEFAULT } = {}) {
+  // v2.66：PDF 内容与“本轮是否附带 context PDF”解耦，同一工具集只有一份可复用 PDF。
   const key = crypto
     .createHash('sha1')
-    .update(JSON.stringify({ toolProtocol: String(toolProtocol), toolNames: Array.isArray(toolNames) ? toolNames : [], maxPages, includeContext: Boolean(includeContext) }))
+    .update(JSON.stringify({ renderer: TOOLS_PDF_RENDERER_VERSION, toolProtocol: String(toolProtocol), toolNames: Array.isArray(toolNames) ? toolNames : [], maxPages }))
     .digest('hex');
   if (toolsPdfCache.has(key)) {
     const hit = toolsPdfCache.get(key);
@@ -362,7 +364,7 @@ export async function getOrCreateToolsPdf({ toolProtocol = '', toolNames = [], m
     toolsPdfCache.set(key, hit);
     return { ...hit, cached: true };
   }
-  const created = await createToolsPdf({ toolProtocol, toolNames, maxPages, includeContext });
+  const created = await createToolsPdf({ toolProtocol, toolNames, maxPages });
   const entry = {
     ...created,
     b64: created.buffer.toString('base64'),

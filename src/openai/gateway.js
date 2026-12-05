@@ -25,7 +25,8 @@ import { guardConversation } from './context-guard.js';
  *   handlers?: Record<string, any>,
  *   enableNonStreamKeepalive?: boolean,
  *   onUpstreamAccepted?: (info: Record<string, any>) => void,
- *   buildRetryDuckMessages?: (guardedMessages: Array<Record<string, any>>) => Array<Record<string, any>>,
+ *   buildRetryDuckMessages?: (guardedMessages: Array<Record<string, any>>) =>
+ *     Array<Record<string, any>> | Promise<Array<Record<string, any>> | { duckMessages: Array<Record<string, any>> }>,
  *   source?: string
  * }} params
  */
@@ -89,12 +90,16 @@ export async function executeUpstreamChatTurn(ctx, params) {
     ...(source ? { source } : {}),
     onContextLimitRetry:
       typeof buildRetryDuckMessages === 'function'
-        ? () => {
+        ? async () => {
             const guarded = guardConversation(conversation, systemPrompt, {
               ...(ctx.config?.context || {}),
               aggressive: true
             });
-            currentDuckMessages = buildRetryDuckMessages(guarded.messages);
+            const rebuilt = await buildRetryDuckMessages(guarded.messages);
+            currentDuckMessages = Array.isArray(rebuilt) ? rebuilt : rebuilt?.duckMessages;
+            if (!Array.isArray(currentDuckMessages) || currentDuckMessages.length === 0) {
+              throw new Error('context-limit retry produced no upstream messages');
+            }
             ctx.log.contextTrimmed = true;
             return taskFor(currentDuckMessages);
           }

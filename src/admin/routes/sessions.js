@@ -312,6 +312,8 @@ async function handleSessionCompact(ctx, sessionId) {
   let summary;
   try {
     const historyChars = split.history.reduce((sum, message) => sum + String(message.content || '').length, 0);
+    // v2.66：仅真实 summarize 的慢分支需要 JSON 保活；短会话 no-op 保持快速返回。
+    ctx.beginJsonKeepalive?.();
     summary = await summarizeConversation(ctx, {
       history: split.history,
       model: compactConfig.model || resolved.id,

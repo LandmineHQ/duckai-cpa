@@ -1375,3 +1375,147 @@ call/result**；`assistant.content` 为空串。请求头含 `x-duckai-continuat
 ### 2.66.3 范围与未覆盖说明
 
 - 本轮离线全量测试与浏览器实测均在隔离目录完成，**未**向真实 `duck.ai` 上游发送在线请求或触发实时画图/联网生图（严格协议、CDN 保活与 Recon diff 逻辑均已通过离线单测与 mock 集成覆盖）。
+
+## 2.67 v2.66 工具与长上下文统一流水线（2026-12-04）
+
+> 用户反馈：客户端工具（`tools[].function`）偶发丢失，长上下文溢出时 `client-tools.pdf` 有时不出现，工具定义在跨轮后消失；
+> 同时参考 `bohrium-club-auto` 的 keepalive 更新，要求 OpenAI 接口与生图在“等待响应头”和“读取响应体”两个阶段都不被 CDN 空闲断开。
+
+### 2.67.1 根因（逐条对应修复）
+
+| # | 根因 | 后果 | 修复 |
+| --- | --- | --- | --- |
+| 1 | `buildToolProtocol` 静默 `slice(0, 12 KiB)` | 工具多/schema 大时后面的工具与参数字典被整段吞掉，模型完全不知道其存在 | 删除截断；完整协议上限 1 MiB，超限 413 `tools_schema_too_large` |
+| 2 | `normalizeToolDefinitions` 对 description `slice(0, 2000)` | 长描述被静默改写，工具语义丢失且无任何错误 | 归一化保留完整描述；入口显式校验 >2000 字符返回 400 `invalid_tools` |
+| 3 | 无 user 消息时 `attachPdfFile` 直接返回原消息 | 日志写“已附 tools PDF”，实际没附，形成假交付 | 创建仅 upstream 的 carrier；挂载返回 `attached:false` 时不再假装成功 |
+| 4 | 只持久化 `toolsHash`，不保存定义 | 下一轮省略 `tools`（Codex/DSH 常态）即变成无工具上下文 | 新增 `toolsets` 表保存定义+协议+PDF；省略 `tools` 继承，`tools:[]` 清空 |
+| 5 | 附件判重只看 filename | 工具集变化后同名旧 PDF 被保留，模型看到过期工具 | 按 artifact 内容哈希判重，同名不同内容确定性替换 |
+| 6 | tools PDF 与 context PDF 共用失败分支 | 任一失败就连带撤销另一个，或回退成“半份”协议 | 两条 artifact 独立生成、独立回退 |
+| 7 | Chat / Responses 各自维护 PDF/前缀条件 | 两侧行为漂移，一侧修复另一侧仍丢工具 | 抽出 `context-planning.js` + `context-assembly.js` 共享流水线 |
+| 8 | 工具名/描述非法规整化时静默丢弃 | 客户端以为工具可用，实际被丢掉 | 名称 `^[a-zA-Z0-9_-]{1,64}$`、重复名、非字符串描述均 400 `invalid_tools` |
+| 9 | `toolsets.pdf_layout` 写入 JSON、读取不反序列化 | 布局恒不相等，每轮重建 tools PDF | `getToolset` 读取时 `JSON.parse`，失败才回退原字符串 |
+
+### 2.67.2 架构（Chat / Responses 共用）
+
+```
+planContextMemory            → 是否复用已存 context PDF / 是否本轮溢出
+canReuseUpstreamPrefix       → 工具集+system+交付完整性是否允许 append
+assembleContextMessages
+  ├─ 阶段0 前缀校验（preserveExistingDelivery）
+  ├─ 阶段1 context artifact（15 页上限，超限 413）
+  ├─ 阶段2 upstream-only carrier + 清除旧布局
+  ├─ 阶段3 tools artifact（失败/超页 → null，不抛）
+  ├─ 阶段4 固定顺序挂载 client-tools.pdf → conversation-context.pdf
+  ├─ 阶段5 PDF 指令或完整内联协议（二选一）
+  └─ 阶段6 verifyToolDelivery 强制不变式
+```
+
+交付不变式：有工具时恰一份 `client-tools.pdf` 且无内联协议，或恰一份**完整**内联协议；否则装配层抛
+500 `tool_delivery_invariant_failed`。前缀复用前用同一判定检查旧快照，不满足则 `tool_delivery_mismatch` 自动重建。
+
+### 2.67.3 自动化检查（本次真实结果）
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 工具/长上下文流水线 | `node --test --test-isolation=none --test-concurrency=1 tests/context-pipeline.test.js` | **19 / 19 PASS** |
+| CDN 保活（含生图 / 压缩 / 499） | `node --test --test-isolation=none --test-concurrency=1 tests/cdn-keepalive.test.js` | **10 / 10 PASS** |
+| 定向回归（8 文件：pipeline / context-pdf-v249 / client-tools-v244 / responses-chain-v246 / cdn-keepalive / duck-contract-and-pdf / openai-images / image-gallery） | 同上逐文件定向执行 | **64 / 64 PASS**（重构前、重构后各一次） |
+| 历史展示回归（history-injection-v248 / manual-compaction-pdf / summary-pdf-compaction） | 同上逐文件定向执行 | **12 / 12 PASS** |
+| 全量 | `npm test` | **586 / 586 PASS，fail 0，exit 0**（duration 292.8 s） |
+
+`context-pipeline.test.js` 覆盖：上游 file part 合法字段、tools PDF 失败与超页均回退完整 inline 恰一次、
+context PDF 失败不撤销工具、无 user carrier 不写历史、大 schema 不截断且超限 413、非法/重复/超长工具定义 400、
+同名同内容幂等与同名异内容替换、前缀复用交付判定、工具集继承与清空、持久化 epoch 递增、旧定义缺失 409、
+旧前缀缺交付自动 rebuild、默认 context PDF 持久化与历史 hot 视图、`toolsets` prune 双向。
+
+`cdn-keepalive.test.js` 覆盖：SSE 心跳、JSON 前导空白、v1 与管理生图的 accepted 后慢 body 保活、
+`/v1/compact` 与 admin session compact 的慢 summarize 保活、短会话 no-op 不保活、前置快速失败保留真实状态、
+已提交后错误仍为合法 JSON/SSE、客户端断开记 499。
+
+### 2.67.4 重构期的历史展示回归（已修复）
+
+流水线重写后 `displayMessages` 一度取自**挂载前**的 `spillDisplay`，而 `attachManagedPdfFile` 返回的是新数组，
+导致历史详情丢失附件元数据，全量出现 3 项回归：`tests/history-injection-v248.test.js:62`（历史应含 `client-tools.pdf`，
+`file` 为 undefined）、`tests/manual-compaction-pdf.test.js:217`（PDF chip 文本应为摘要）、
+`tests/summary-pdf-compaction.test.js:236`（应保留 context PDF 元数据，取值 undefined）。
+
+修复：`displayMessages` 改为取挂载之后的 `duckMessages`；创建 upstream-only carrier 时仍回退 `historyMessages`
+（保持无 user 场景 `assembled.displayMessages === messages` 的严格相等，carrier 不进入历史）；
+内联协议用 `protocolText.replace(protocolText, '')` 从展示文本中剥离，避免历史重复显示整份协议。
+修复后上述 3 文件 12/12 通过，全量 586/586 通过。
+
+### 2.67.5 双路对抗式审查与裁决（2026-12-05）
+
+对 v2.66 改动启动两个只读 `research` 子代理独立红队审查（工具流水线、保活与会话各一路），
+主代理逐条按代码路径与可复现测试裁决，不照单全收。
+
+#### 采纳并修复
+
+| # | 审查发现 | 证据 / 影响 | 修复 |
+| --- | --- | --- | --- |
+| A | `/v1/compact` 写 `conversation_state` 时把 `toolsHash` 置空 | 压缩后同 session 省略 `tools` 会静默退化为无工具 | 写入前读回既有状态，保留 `toolsHash` 与 `systemPrompt` |
+| B | 只凭 `[工具调用协议]` 标题判定工具已交付 | 用户合法粘贴该标题即触发 500 `tool_delivery_invariant_failed` | 交付判定改为 `inspectToolDelivery`：受管 file part 计数 + 完整协议精确匹配 |
+| C | context-limit 重试只重建文本，绕过装配层 | chat / responses × 流式 / 非流式四条路径第二次上游丢工具与 context PDF | 新增 `createContextRetryBuilder`；重试重新装配，只替换 upstream 快照，不裁 canonical |
+| D | prefix-reuse 时 `preserveExistingDelivery` 丢弃历史附件 | 历史详情看不到 `client-tools.pdf` / `conversation-context.pdf`，context 元数据丢失 | 把旧快照首条 user 的受管 PDF 元数据合回 `displayMessages` |
+| E | `history.injection.protocolText` 截成 30k | 可达 1 MiB 的完整协议被截断，历史展示与审计不完整 | 上限改为 `MAX_PROTOCOL_CHARS`（1 MiB） |
+| F | 从 `toolsets` 表恢复定义未校验一致性 | 旧行错配或渲染器升级后可能把另一套工具静默发给上游 | 复用 `normalizeRequestedTools` 严格校验，并核对 `hashToolset(定义) === 期望 hash`，不一致 409 |
+| G | 缺省 epoch 被 `Number(null) === 0` 判成显式 0 | epoch ≥ 1 的稳定会话下一轮被隐式 fork，canonical 与 system prompt 全部丢失；chat 与 responses 共用 `diffSession`，影响面覆盖两者 | `diffSession` 区分缺省与显式 0：缺省不触发 fork，显式 `0` / `'0'` 保留原契约 |
+
+缺陷 G 的实际根因与此前审查报告的猜测不同：第二轮新增 system 时 epoch 已正确由 0 增至 1，
+第三轮并非 `system_prompt_changed` 重建，而是缺省 `requestedEpoch` 被判成显式 0 后直接 fork。
+三轮 probe 的持久化结果为：epoch 0 / system `first system` → epoch 1 / 合并 system →
+epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ requestedEpoch: null })`
+在 `state.epoch = 1` 时同样返回 `mode: 'fork'`。修复后新增两条回归：三轮 Responses 用例断言
+第二轮 epoch +1、第三轮 epoch 与 system 不变、canonical 为 `Q1/Q2/Q3`、第三轮上游前缀与第二轮逐字节一致；
+纯函数用例锁定 `null` / `undefined` / `''` 不 fork 而 `0` / `'0'` 仍 fork。
+
+#### 测试语义澄清（非产品缺陷）
+
+`firstUserContent` 的既有契约是**实际发往上游的首条 user 文本**。context PDF 溢出后原始长历史已进入
+`conversation-context.pdf`，上游首条 user 是热输入（测试中为 `Q2`）。原先要求它包含已被移入 PDF 的
+22,000 字原文属于断言错误，已改为断言 `injection.firstUserContent === 实际上游首条 user.content`、
+含热输入且不含旧长文本；两份 PDF chips、无 base64、context PDF reused 元数据等严格断言保持不变，
+未为通过测试修改 `preserveExistingDelivery`。
+
+#### 定向测试发现的额外回归
+
+十文件定向套件首轮 79 pass / 1 fail：`tests/summary-pdf-compaction.test.js:329`
+「后续请求应挂载摘要 context PDF」。根因是重构时在 `src/openai/chat.js` 给 `compressionPdf`
+加载加了 `!storedConversation` 守卫，而 `/v1/compact` 会写入 `conversation_state`，
+压缩后的普通轮次 `storedConversation` 为真，摘要 PDF 因此不再被读回。移除该守卫后，
+`summary-pdf-compaction` / `manual-compaction-pdf` / `compact-api` 三文件 12/12 通过。
+
+#### 未采纳（保留现状）
+
+| 议题 | 保留理由 |
+| --- | --- |
+| 旧非空 SHA-1 `toolsHash` 无定义时返回 409 `session_tools_unavailable` | 有意设计：宁可让客户端重发 `tools`，不静默降级成无工具 |
+| `tools: []` 显式清空 | 与“省略即继承”构成确定语义，不应改为继承 |
+| 完整 legacy inline 协议可复用、12 KiB 截断的 inline 重建 | 完整交付可安全复用；截断交付本身不可信，必须重建 |
+| `toolsets` prune 仅删 30 天且未被引用的记录 | 未发现误删活跃引用的路径 |
+| `X-Session-Epoch` 响应头表示请求前 epoch | 既有契约，改动会影响客户端判断时序 |
+| context PDF 15 页上限返回 413 | Free 实测硬限制，静默丢内容后果更严重 |
+| 单条 user 超过 20k 字符的既有边界 | 与本次审查目标无关，未扩大改动范围 |
+| 压缩路径没有 `onUpstreamAccepted` 钩子 | `summarizeMessages` 不接收 handlers；已记录为运维边界，`preHeaderKeepaliveDelayMs: 0` 等于关闭该路径保活 |
+
+#### 本次真实验证结果
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 核心流水线 + 审查回归 | `context-pipeline.test.js` + `context-pipeline-review.test.js` | **36 / 36 PASS** |
+| CDN 保活（含生图 / 压缩的错误边界） | `cdn-keepalive.test.js` | **12 / 12 PASS** |
+| 压缩相关 | `summary-pdf-compaction` + `manual-compaction-pdf` + `compact-api` | **12 / 12 PASS** |
+| 十文件定向套件（首轮） | 见 §2.67.3 命令 | 79 pass / 1 fail（摘要 PDF 回归，已修） |
+| 十文件定向套件（修复后） | 同上 | **80 / 80 PASS，exit 0** |
+| 全量 | `npm test` | **605 / 605 PASS，fail 0，exit 0**（duration 255.2 s） |
+
+§2.67.3 表中的 586/586 属于前序重构阶段的结果；本节只登记本轮修复后的复测数字，
+两者不互相替代。
+
+### 2.67.6 未覆盖与约束
+
+- 全程离线 mock，**未**向真实 `duck.ai` 发送请求；keepalive 时序基于本地 `preHeaderKeepaliveDelayMs` /
+  `keepaliveIntervalMs` 缩短后的观测，生产默认值仍为 8000 / 10000 ms。
+- 压缩摘要路径没有 `onUpstreamAccepted` 钩子，保活只由 pre-header 延迟触发；`preHeaderKeepaliveDelayMs: 0`
+  在该路径等于关闭保活（`MockDuckClient.summarizeMessages` 新增的 `delayMs` 仅用于测试）。
+- 未改动 `X-Session-Epoch` 响应头语义（仍表示请求前已持久化 epoch）；未新增前端改动，未运行前端构建。

@@ -146,7 +146,12 @@ export function diffSession({ state = null, incoming = [], requestedEpoch = null
     return { canonical: rawIncoming, newMessages: rawIncoming, clientView: incomingView, epoch: 0, mode: 'new', appended: incomingView.length };
   }
   const stateEpoch = Number.isFinite(state.epoch) ? state.epoch : 0;
-  const explicitEpoch = Number.isFinite(Number(requestedEpoch)) ? Math.trunc(Number(requestedEpoch)) : null;
+  // 缺省 epoch 表示“沿用当前会话”，不能经 `Number(null) === 0` 被当成显式 0；
+  // 否则 epoch >= 1 的稳定会话下一轮必然被判 fork，canonical 与 system prompt 全部丢失。
+  // 显式数字 0 / 字符串 '0' 仍按既有契约视为请求重建。
+  const hasRequestedEpoch = requestedEpoch !== null && requestedEpoch !== undefined && requestedEpoch !== '';
+  const explicitEpoch =
+    hasRequestedEpoch && Number.isFinite(Number(requestedEpoch)) ? Math.trunc(Number(requestedEpoch)) : null;
   if (fork === true || (explicitEpoch != null && explicitEpoch !== stateEpoch)) {
     return {
       canonical: rawIncoming,

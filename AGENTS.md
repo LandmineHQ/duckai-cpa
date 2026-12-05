@@ -129,9 +129,59 @@ data/                运行时数据（不入库；含敏感文件）
   同一会话的 context PDF 持久化在 `context_pdfs` 表（scope = session id / previous_response_id / 首条 user 稳定哈希），后续轮次复用同一 PDF，不再每轮生成；只有再次触发溢出/手动 `/v1/compact` 才更新。
   15 页是 Free 实测硬限制；超过时返回 413 `context_pdf_capacity_exceeded`，不静默丢内容。
   会话历史跳过 system/developer 消息（system/developer 消息不再渲染成巨大 pill）；只保存 PDF 元数据（filename/pages/bytes），前端 `ChatMessageBubble` 渲染 PDF chip（用户气泡内）；`ReadDocument` 等工具显示为「文档读取」；历史展示会去掉注入的「[系统提示] 附件…」指令文本。
-  只要本次请求带 client tools，就生成 **client-tools.pdf**（即使文本 <20k、没有 context PDF）；完整工具协议不再注入文本。历史 `injection.protocolText` 改为 PDF 用途说明（protocolKind=client-tools-pdf），完整工具协议在 client-tools.pdf 弹窗查看；无 context PDF 时历史显示 `工具说明 PDF` 徽章。
+  只要本次请求带 client tools，就生成 **client-tools.pdf**（即使文本 <20k、没有 context PDF）；正常情况下完整工具协议不再注入文本。历史 `injection.protocolText` 改为 PDF 用途说明（protocolKind=client-tools-pdf），完整工具协议在 client-tools.pdf 弹窗查看；无 context PDF 时历史显示 `工具说明 PDF` 徽章。
+  **v2.66 起**：tools PDF 生成失败或超页时回退为完整内联协议（恰一次），此时 `protocolKind=text-fallback`；PDF 与内联不得同时交付。
   token 用量改用 gpt-tokenizer（`src/openai/tokens.js`），PDF/图片也计入；chat 返回 prompt/completion tokens，responses 返回 input/output tokens。
   `scripts/page-check.mjs` 默认**不再向上游发真实消息**；需要真实会话压缩验收时显式加 `--allow-upstream`。
+- **工具 + 长上下文统一流水线（v2.66）**：Chat 与 Responses 不再各自维护 PDF/前缀条件，统一由
+  `src/app/session/context-planning.js`（`planContextMemory` / `evaluateStoredContextPdf` / `canReuseUpstreamPrefix` /
+  `inspectToolDelivery`）与 `src/app/session/context-assembly.js`（前缀校验 → context artifact → upstream carrier →
+  tools artifact → 固定顺序挂载 → 强制交付验证）驱动。硬性契约：
+  - 有工具时必须**恰好一种**交付：一份 `client-tools.pdf`（且无内联协议），或**恰好一份完整**内联协议；
+    只有 `[工具调用协议]` 标题不算交付。装配层最终校验失败直接 500 `tool_delivery_invariant_failed`，
+    不向上游发送“看起来有附件、实际没工具”的请求。
+  - **tools PDF 与 context PDF 独立失败**：tools PDF 生成失败/超页只回退完整内联协议（恰一次），不撤销 context PDF；
+    context PDF 失败也不撤销工具交付。禁止用 `JSON.stringify(...).includes('client-tools.pdf')` 之类字符串判断交付，
+    必须按 `message.files` 的 file part 计数（指令文本里也会出现该文件名）。
+  - **工具集继承（v2.66，BREAKING）**：`tools` 省略 → 继承上一轮（session state / `previous_response_id` 链，
+    重启后从 `toolsets` 表恢复完整定义与协议）；`tools: []` 显式清空。非空旧 `toolsHash` 的定义不可恢复时返回
+    **409 `session_tools_unavailable`**，绝不静默降级成无工具。工具名必须匹配 `^[a-zA-Z0-9_-]{1,64}$`，
+    重复名、非字符串描述、描述超 2000 字符、schema 非对象一律 400 `invalid_tools`。
+  - **协议不截断**：完整协议上限 1 MiB（`MAX_PROTOCOL_CHARS`），超过返回 **413 `tools_schema_too_large`**；
+    历史上按 12 KiB 静默截断会直接吞掉后面的工具与 schema，不得恢复。
+  - **`toolsets` 表（内容寻址）**：保存定义、完整协议、renderer 版本、可选 PDF 与布局；prune 只删除
+    `updated_at` 超过 30 天**且**未被 `responses` / `conversation_state` 引用的记录。`pdf_layout` 写入时 JSON 序列化，
+    读取时必须反序列化，否则布局比较永远不等、每轮都重建 PDF。
+  - **无 user 消息**：创建仅存在于 upstream 的 carrier（`ARTIFACT_CARRIER_TEXT`），不写入 canonical/history，
+    不得伪造客户端用户消息。
+  - **前缀复用**：工具集渲染器版本或工具定义变化会改变 `toolsHash`，从而自动 rebuild 并递增持久化 `epoch`；
+    旧 `upstream` 快照缺工具交付时由 `canReuseUpstreamPrefix` 判定 `tool_delivery_mismatch` 并重建，
+    不向客户端新增可重试的 409。`X-Session-Epoch` 响应头仍表示**请求前**已持久化的 epoch。
+  - context PDF 上限仍是 **15 页**，超限 413 `context_pdf_capacity_exceeded`，不静默丢内容。
+  - `artifactHash` / `artifactKind` / `layout` 仅用于网关内部判重与校验，**不得**进入 duck.ai 的 file part
+    （上游只接受 `{type,content,encoding,mimeType,filename}`）。
+  - **审查后补强（v2.66，2026-12-05）**：
+    - `/v1/compact` 写 `conversation_state` 前必须读回既有状态并保留 `toolsHash` / `systemPrompt`；压缩不是“显式清空工具集”。
+    - 交付判定只看 `message.files` 的受管 file part 数量与**完整协议文本**；用户自己粘贴的 `[工具调用协议]` 标题不算交付。
+    - 所有 context-limit 重试（chat / responses × 流式 / 非流式）都必须走 `createContextRetryBuilder` 重新装配，
+      只替换 `upstream` 快照，不得裁剪 canonical / `client_json`，否则下一轮完整回放会误报 409。
+    - prefix-reuse 时 `preserveExistingDelivery` 必须把旧快照首条 user 的受管 PDF 元数据合回 `displayMessages`，
+      历史 chips 与 context 元数据不得因复用而丢失。
+    - 从 `toolsets` 表恢复的定义必须重新走严格校验，且 `hashToolset(定义) === 期望 hash`；不一致按“定义不可恢复”409。
+    - `history.injection.protocolText` 上限为 `MAX_PROTOCOL_CHARS`（1 MiB），不得再把可达 1 MiB 的完整协议截成 30k。
+    - `injection.firstUserContent` 表示**实际发往上游的首条 user 文本**：context PDF 溢出后它是热输入 user，
+      原始长历史已进入 `conversation-context.pdf`，不要按“canonical 最早一条 user”理解。
+    - **缺省 epoch ≠ 显式 0**：`x-session-epoch` / `body.epoch` 缺失时不得经 `Number(null) === 0` 判成显式 0；
+      否则 epoch ≥ 1 的稳定会话下一轮会被隐式 fork，canonical 与 system prompt 全部丢失。显式传 `0` 仍按原契约触发 fork。
+- **两阶段保活（v2.66）**：慢同步接口必须在“等待响应头”和“读取响应体”两个阶段都持续下行字节。
+  非流式 JSON（chat/responses/images/compact/admin images/Recon）：`ctx.beginJsonKeepalive()` 之后，
+  `preHeaderKeepaliveDelayMs`（默认 8000，0 = 关闭）到期先发 HTTP 200 + 一个空格，`onUpstreamAccepted`
+  再调用 `ctx.markJsonKeepaliveAccepted()` 把后续截止时间收紧到 `keepaliveIntervalMs`；每 `keepaliveIntervalMs`
+  续写一个 RFC 8259 合法前导空格，完成/出错走 `finishJson`/`finishError`。流式 SSE 用
+  `createPreHeaderSSEKeepalive` + 空闲感知 `: keepalive` 心跳。语义约束：截止前的快速失败仍保留真实 HTTP 状态码；
+  已提交后的失败写出完整 OpenAI 错误 JSON/SSE 帧；客户端中途断开记 499。**压缩路径没有 accepted 钩子**
+  （`summarizeMessages` 不接收 handlers），因此 `/v1/compact` 与 admin session compact 只靠 pre-header 延迟提交，
+  配置 `preHeaderKeepaliveDelayMs: 0` 等于关闭该校验路径的保活。
 - **手动压缩 marker（v2.56）**：客户端手动压缩不调用 `/v1/compact`，而是在 `/v1/responses` 的 input 里发一条 user 消息：
   `Another language model started to solve this problem ...`。网关必须识别 marker，把 marker 之前旧对话 + 摘要写入
   `conversation-context.pdf`，marker 之后的消息（含当前 user）作为 hot text；同一 session/canonical，旧 user 不残留。

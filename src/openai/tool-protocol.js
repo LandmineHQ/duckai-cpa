@@ -10,11 +10,16 @@
  * 只做 client 模式：工具由客户端（Codex/DSH）本地执行，网关不执行、不接 MCP。
  */
 
+import { OpenAIError } from './errors.js';
+
 const NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-const MAX_TOOLS = 64;
+export const MAX_TOOL_DEFINITIONS = 64;
 const MAX_CALLS = 8;
 const MAX_ARGUMENT_BYTES = 64 * 1024;
-const MAX_PROTOCOL_CHARS = 12 * 1024;
+// v2.66：完整协议上限（不再静默截断）。正常客户端工具集远低于该值；
+// 超过时返回明确 413，绝不发送“少几个工具”的请求。
+export const MAX_PROTOCOL_CHARS = 1024 * 1024;
+export const TOOL_PROTOCOL_RENDERER_VERSION = 'v3';
 
 /** @typedef {{ name: string, description: string, parameters: Record<string, any> }} CanonicalTool */
 /** @typedef {{ id: string, type: 'function', function: { name: string, arguments: string } }} CanonicalToolCall */
@@ -50,22 +55,34 @@ export function normalizeToolDefinitions(tools) {
     seen.add(name);
     out.push({
       name,
-      description: typeof fn.description === 'string' ? fn.description.slice(0, 2000) : '',
+      // v2.66：完整保留描述；调用方（tool-registry）在入口显式校验长度，
+      // 不再在归一化阶段静默截短。
+      description: typeof fn.description === 'string' ? fn.description : '',
       parameters
     });
-    if (out.length >= MAX_TOOLS) break;
+    if (out.length >= MAX_TOOL_DEFINITIONS) break;
   }
   return out;
 }
 
 /**
- * 生成注入最后一条 user 消息的工具协议文本。
+ * 生成注入第一条 user 消息（稳定前缀）的工具协议文本。
+ *
+ * v2.66：移除 12KiB 静默截断。工具多或 schema 大时，截断会让模型完全不知道
+ * 后面的工具存在，且可能把 JSON schema 从中间切断。现在要么完整交付，要么
+ * 由调用方拿到明确错误。
+ *
  * @param {CanonicalTool[]} tools
+ * @param {{limit?: number, param?: string}} [options]
  * @returns {string}
  */
-export function buildToolProtocol(tools) {
+export function buildToolProtocol(tools, options = {}) {
   const list = Array.isArray(tools) ? tools : [];
   if (!list.length) return '';
+  const limit = Number.isFinite(Number(options.limit)) && Number(options.limit) > 0
+    ? Math.trunc(Number(options.limit))
+    : MAX_PROTOCOL_CHARS;
+  const param = typeof options.param === 'string' && options.param ? options.param : 'tools';
   const lines = [
     '[工具调用协议]',
     '你可以在需要时调用以下外部工具。工具由客户端执行，你只负责输出调用请求，不要说无法调用。',
@@ -85,7 +102,14 @@ export function buildToolProtocol(tools) {
     }
     lines.push(`- ${tool.name}: ${tool.description || '(无描述)'}；参数 schema: ${schema}`);
   }
-  return lines.join('\n').slice(0, MAX_PROTOCOL_CHARS);
+  const protocol = lines.join('\n');
+  if (protocol.length > limit) {
+    throw new OpenAIError(
+      `Client tools protocol is too large (${protocol.length} chars, limit ${limit}). Reduce tool descriptions/schemas.`,
+      { status: 413, type: 'invalid_request_error', code: 'tools_schema_too_large', param }
+    );
+  }
+  return protocol;
 }
 
 /**
@@ -295,7 +319,8 @@ export function formatToolCallsForHistory(toolCalls) {
 }
 
 export const TOOL_PROTOCOL_LIMITS = Object.freeze({
-  maxTools: MAX_TOOLS,
+  maxTools: MAX_TOOL_DEFINITIONS,
   maxCalls: MAX_CALLS,
-  maxArgumentBytes: MAX_ARGUMENT_BYTES
+  maxArgumentBytes: MAX_ARGUMENT_BYTES,
+  maxProtocolChars: MAX_PROTOCOL_CHARS
 });

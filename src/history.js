@@ -11,6 +11,8 @@ import crypto from 'node:crypto';
 
 import { openDatabase } from './db.js';
 
+import { MAX_PROTOCOL_CHARS } from './openai/tool-protocol.js';
+
 const DEFAULT_RETENTION_DAYS = 30;
 const MAX_MESSAGES = 400;
 const MAX_MESSAGE_CHARS = 20000;
@@ -69,9 +71,12 @@ function normalizeInjection(raw) {
   const clientTools = Array.isArray(raw.clientTools)
     ? raw.clientTools.filter((name) => typeof name === 'string' && name).slice(0, 64)
     : [];
-  const protocolText = typeof raw.protocolText === 'string' ? raw.protocolText.slice(0, 30000) : '';
+  const protocolText = typeof raw.protocolText === 'string' ? raw.protocolText.slice(0, MAX_PROTOCOL_CHARS) : '';
+  // firstUserContent = 首条 user 正文 + 完整协议 + 注入指令，必须容得下协议本身上限。
   const firstUserContent =
-    typeof raw.firstUserContent === 'string' ? raw.firstUserContent.slice(0, 60000) : '';
+    typeof raw.firstUserContent === 'string'
+      ? raw.firstUserContent.slice(0, MAX_PROTOCOL_CHARS + 200000)
+      : '';
   return {
     injected: raw.injected === true || Boolean(protocolText),
     clientTools,

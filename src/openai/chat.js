@@ -56,7 +56,9 @@ import {
   stripSpillInstruction,
   sanitizeFileMetadata
 } from './context-spill.js';
-import { assembleContextMessages } from '../app/session/context-assembly.js';
+import { assembleContextMessages, createContextRetryBuilder } from '../app/session/context-assembly.js';
+import { planContextMemory, canReuseUpstreamPrefix } from '../app/session/context-planning.js';
+import { resolveEffectiveToolset } from './tool-registry.js';
 import {
   applySessionLogFields,
   loadAuthoritativeState,
@@ -1050,11 +1052,8 @@ export async function handleChatCompletions(req, res, ctx) {
   const reasoning = resolveReasoningEffort(resolved.model, body.reasoning_effort ?? body.reasoning?.effort);
   const flags = resolveToolFlags(ctx.config, resolved.model, body);
   if (flags.dropped && flags.dropped.length) ctx.log.droppedTools = flags.dropped;
-  // v2.44：客户端工具（Codex/DSH 文件工具）——Completions 形状自动归一化
-  const clientTools =
-    ctx.config?.tools?.clientFunctionCalling?.enabled === false ? [] : normalizeToolDefinitions(body.tools);
-  if (clientTools.length) ctx.log.clientTools = clientTools.map((tool) => tool.name);
-  const useClientToolsPdf = clientTools.length > 0 && ctx.config?.context?.pdfSpill?.enabled !== false;
+  // v2.66：客户端工具集在拿到 storedConversation 之后统一解析（见下）。
+  // 这里只保留内置工具 flags，避免把 `tools: undefined` 当成空集。
   let systemPrompt = composeSystemPrompt(ctx.config, resolved, messages.systemParts);
   // v2.59：authoritative session 的 system prompt 属于会话前缀；压缩摘要保存在 state.systemPrompt，
   // 普通轮次必须复用同一前缀（system/tools 变化视为压缩/新 epoch）。
@@ -1099,6 +1098,26 @@ export async function handleChatCompletions(req, res, ctx) {
   } else if (!manualCompaction && conversationMode === 'server' && responseStore?.enabled && ctx.sessionKey) {
     storedConversation = await responseStore.getConversation(ctx.sessionKey);
   }
+  // v2.66：统一工具集解析。
+  //   - `tools` 显式提供 → 替换定义（空数组表示清空）；
+  //   - `tools` 省略 → 继承上一轮工具集（重启后从 toolsets 表恢复）；
+  //   - 旧工具集定义不可恢复 → 409，不静默降级为“无工具”。
+  const previousToolsHash = conversationState?.toolsHash || storedConversation?.toolsHash || null;
+  const toolset = await resolveEffectiveToolset({
+    rawTools: body.tools,
+    toolsProvided: body.tools !== undefined,
+    enabled: ctx.config?.tools?.clientFunctionCalling?.enabled !== false,
+    previousToolsHash,
+    lookupToolset: responseStore?.enabled
+      ? (hash) => responseStore.getToolset(hash)
+      : null,
+    param: 'tools'
+  });
+  const clientTools = toolset.tools;
+  const toolsHash = toolset.toolsHash;
+  if (clientTools.length) ctx.log.clientTools = clientTools.map((tool) => tool.name);
+  ctx.log.toolsetSource = toolset.source;
+  const useClientToolsPdf = clientTools.length > 0 && ctx.config?.context?.pdfSpill?.enabled !== false;
   if (ctx.sessionKey) {
     try {
       ctx.res.setHeader('X-Session-Id', ctx.sessionKey);
@@ -1146,42 +1165,37 @@ export async function handleChatCompletions(req, res, ctx) {
     model: resolved.id,
     conversation: messages.conversation
   });
-  let pdfState = null;
-  let pdfReuse = false;
-  let pdfHot = null;
-  if (pdfSpillConfig.enabled !== false && !storedConversation && responseStore?.enabled) {
-    pdfState = await responseStore.getContextPdf(pdfScope);
-    if (
-      pdfState &&
-      pdfState.coveredCount <= messages.conversation.length &&
-      pdfState.coveredHash === hashConversationPrefix(messages.conversation.slice(0, pdfState.coveredCount))
-    ) {
-      const hot = messages.conversation.slice(pdfState.coveredCount);
-      if (messageTextChars(hot) + String(systemPrompt || '').length <= pdfInputLimit) {
-        pdfReuse = true;
-        pdfHot = hot;
-      }
-    }
+  let compressionPdf = null;
+  // 压缩摘要 PDF 属于 conversation_state 的既成事实：即使本轮存在 storedConversation
+  // （压缩后 canonical 已被缩短），也必须读回并在后续普通轮次复用，否则摘要 PDF 丢失。
+  if (
+    !manualCompaction?.contextPdfState &&
+    conversationState?.compression &&
+    conversationState.contextPdfScope &&
+    responseStore?.enabled
+  ) {
+    compressionPdf = await responseStore.getContextPdf(conversationState.contextPdfScope);
   }
-  // v2.51：手动压缩请求直接复用/使用刚生成的 context PDF（hot text 已在上面裁剪）。
-  if (manualCompaction) {
-    pdfState = manualCompaction.contextPdfState || null;
-    pdfReuse = Boolean(pdfState);
-    pdfHot = messages.conversation;
-  } else if (conversationState?.compression && conversationState.contextPdfScope && responseStore?.enabled) {
-    // 压缩后的普通轮次：同一 session 继续复用已存 context PDF。
-    const statePdf = await responseStore.getContextPdf(conversationState.contextPdfScope);
-    if (statePdf) {
-      pdfState = statePdf;
-      pdfReuse = true;
-      pdfHot = messages.conversation;
-    }
+  let scopedPdf = null;
+  if (!storedConversation && pdfSpillConfig.enabled !== false && responseStore?.enabled) {
+    scopedPdf = await responseStore.getContextPdf(pdfScope);
   }
-  const pdfSpillPlanned =
-    !pdfReuse &&
-    pdfSpillConfig.enabled !== false &&
-    messages.conversation.length > 1 &&
-    messages.promptChars + String(systemPrompt || '').length > pdfInputLimit;
+  const memoryPlan = planContextMemory({
+    conversation: messages.conversation,
+    systemPrompt,
+    promptChars: messages.promptChars,
+    pdfSpillConfig,
+    storedPdf: scopedPdf,
+    compressionPdf,
+    manualCompaction,
+    allowPrefixReuse: false,
+    kind: 'chat'
+  });
+  const pdfState = memoryPlan.storedPdf;
+  const pdfReuse = memoryPlan.pdfReuse;
+  const pdfHot = memoryPlan.pdfHot;
+  const pdfSpillPlanned = memoryPlan.pdfSpillPlanned;
+  if (memoryPlan.reason) ctx.log.memoryPlan = memoryPlan.reason;
   if (!storedConversation && !pdfSpillPlanned && ctx.sessionKey && ctx.chatSummaries) {
     const compactConfig = getCompactConfig(ctx.config);
     const split = splitForCompact(messages.conversation, compactConfig.keepRecentMessages);
@@ -1242,7 +1256,6 @@ export async function handleChatCompletions(req, res, ctx) {
       : Array.isArray(body.messages)
         ? body.messages
         : [];
-  const toolsHash = crypto.createHash('sha1').update(JSON.stringify(clientTools)).digest('hex');
   let canonicalBefore = rawMessages;
   let tailRaw = rawMessages;
   let canonicalForSave = rawMessages;
@@ -1277,11 +1290,20 @@ export async function handleChatCompletions(req, res, ctx) {
     if (!tailRaw.length) {
       throw badRequest('no new messages for this session', 'messages', 'no_new_messages');
     }
-    const reusablePrefix =
-      Array.isArray(storedConversation.upstream) &&
-      storedConversation.upstream.length > 0 &&
-      storedConversation.toolsHash === toolsHash &&
-      (storedConversation.systemPrompt || '') === (systemPrompt || '');
+    const prefixCheck = canReuseUpstreamPrefix({
+      previousRecord: {
+        upstream: storedConversation.upstream,
+        toolsHash: storedConversation.toolsHash || null,
+        systemPrompt: storedConversation.systemPrompt || ''
+      },
+      toolsHash,
+      systemPrompt,
+      manualCompaction: null,
+      stateRepaired: false,
+      clientTools
+    });
+    const reusablePrefix = prefixCheck.reuse;
+    if (!reusablePrefix) ctx.log.prefixReuseReason = prefixCheck.reason;
     if (reusablePrefix) {
       const tail = normalizeChatMessages(tailRaw, { allowEmptyUser: true });
       // v2.58/v2.59：prefix-reuse 的 tail 也必须保留 replay 图片（normalizeChatMessages 会丢 message.images）。
@@ -1321,9 +1343,6 @@ export async function handleChatCompletions(req, res, ctx) {
     ctx.historyMessages = historyMessages;
     if (guarded.trimmed) ctx.log.contextTrimmed = true;
     let upstreamMessages = guarded.messages;
-    if (clientTools.length && !useClientToolsPdf) {
-      upstreamMessages = injectProtocolIntoFirstUser(guarded.messages, buildToolProtocol(clientTools));
-    }
     duckMessages = buildDuckMessages({
       systemPrompt,
       conversation: upstreamMessages,
@@ -1339,6 +1358,7 @@ export async function handleChatCompletions(req, res, ctx) {
     conversation: messages.conversation,
     historyMessages,
     clientTools,
+    toolsHash,
     pdfSpillConfig,
     inputCharLimit: pdfInputLimit,
     scopeKey: pdfScope,
@@ -1346,6 +1366,8 @@ export async function handleChatCompletions(req, res, ctx) {
     storedPdf: pdfState,
     reuseStoredPdf: pdfReuse,
     useClientToolsPdf,
+    storedToolsPdf: toolset.storedPdf,
+    preserveExistingDelivery: prefixReused,
     conversationChain: ctx.log.conversationChain,
     compression: manualCompaction?.compression || null,
     logger: ctx.logger
@@ -1389,6 +1411,29 @@ export async function handleChatCompletions(req, res, ctx) {
     compactedInfo,
     streamOptions: body.stream_options && typeof body.stream_options === 'object' ? body.stream_options : null
   };
+  // v2.66：context-limit 重试必须走同一装配流水线，否则第二次上游请求会丢 tools/context PDF。
+  params.rebuildRetry = createContextRetryBuilder({
+    ctx,
+    params,
+    baseInput: {
+      kind: 'chat',
+      clientTools,
+      toolsHash,
+      pdfSpillConfig,
+      inputCharLimit: pdfInputLimit,
+      scopeKey: pdfScope,
+      responseStore,
+      useClientToolsPdf,
+      storedToolsPdf: toolset.storedPdf,
+      conversationChain: 'context-retry',
+      compression: manualCompaction?.compression || null,
+      logger: ctx.logger
+    },
+    buildMessages: buildDuckMessages,
+    systemPrompt,
+    promptMode: ctx.config?.prompts?.mode,
+    conversation: canonicalForSave
+  });
 
   if (stream) {
     await streamChatCompletion(ctx, params);
@@ -1523,12 +1568,14 @@ async function callChatUpstreamOnce(
     handlers,
     enableNonStreamKeepalive,
     onUpstreamAccepted,
-    buildRetryDuckMessages: (guardedMessages) =>
-      buildDuckMessages({
-        systemPrompt: prompt,
-        conversation: guardedMessages,
-        promptMode: ctx.config?.prompts?.mode
-      })
+    buildRetryDuckMessages: params.rebuildRetry
+      ? (guardedMessages) => params.rebuildRetry(guardedMessages)
+      : (guardedMessages) =>
+          buildDuckMessages({
+            systemPrompt: prompt,
+            conversation: guardedMessages,
+            promptMode: ctx.config?.prompts?.mode
+          })
   });
   if (finalDuckMessages && !conversation) params.duckMessages = finalDuckMessages;
   return { collected, result };
@@ -1859,6 +1906,10 @@ async function streamChatCompletion(ctx, params) {
       ctx.callUpstream(taskFor(params.duckMessages), {
         model,
         onContextLimitRetry: () => {
+          if (typeof params.rebuildRetry === 'function') {
+            ctx.log.contextTrimmed = true;
+            return params.rebuildRetry().then((messages) => taskFor(messages));
+          }
           const guarded = guardConversation(params.conversation, params.systemPrompt, {
             ...(ctx.config?.context || {}),
             aggressive: true

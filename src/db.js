@@ -190,6 +190,19 @@ CREATE TABLE IF NOT EXISTS context_pdfs (
   expires_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_context_pdfs_expires ON context_pdfs(expires_at);
+CREATE TABLE IF NOT EXISTS toolsets (
+  tools_hash TEXT PRIMARY KEY,
+  tools_json TEXT NOT NULL,
+  protocol_text TEXT NOT NULL,
+  renderer_version TEXT NOT NULL,
+  pdf_b64 TEXT,
+  pages INTEGER,
+  bytes INTEGER,
+  pdf_layout TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_toolsets_updated ON toolsets(updated_at DESC);
 CREATE TABLE IF NOT EXISTS image_gallery (
   id TEXT PRIMARY KEY,
   prompt TEXT NOT NULL,

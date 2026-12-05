@@ -508,6 +508,9 @@ export async function handleCompact(req, res, ctx) {
         ? previous
         : null;
   const historyChars = history.reduce((sum, message) => sum + message.content.length, 0);
+  // v2.66：summarize 是慢同步上游调用；在真实调用前启动非流式 JSON 保活，
+  // 快速校验错误仍保留精确状态码。完成/出错由 ctx.json / sendError 停止。
+  ctx.beginJsonKeepalive?.();
   const summary = await summarizeConversation(ctx, {
     history,
     model: requestedModel,
@@ -552,14 +555,21 @@ export async function handleCompact(req, res, ctx) {
       if (sessionKey) {
         try {
           const keptMessages = normalized.messages.slice(history.length);
+          // v2.66：压缩不是“显式清空工具集”。既有 toolsHash 必须保留，否则下一轮
+          // 省略 tools 时会静默退化成无工具；对应定义已由首轮装配写入 toolsets 表。
+          const existingState = await ctx.responsesStore
+            .getConversation(sessionKey)
+            .catch(() => null);
+          const preservedToolsHash = existingState?.toolsHash || null;
+          const preservedSystemPrompt = normalized.systemPrompt || existingState?.systemPrompt || null;
           await ctx.responsesStore.saveConversation({
             sessionKey,
             model: summary.model || requestedModel || null,
             mode: 'compact',
-            systemPrompt: normalized.systemPrompt || null,
+            systemPrompt: preservedSystemPrompt,
             canonical: keptMessages,
             upstream: [],
-            toolsHash: null,
+            toolsHash: preservedToolsHash,
             compression: {
               trigger: 'compact',
               summaryHash,

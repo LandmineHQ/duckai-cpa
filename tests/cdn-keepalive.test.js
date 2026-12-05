@@ -11,8 +11,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 
-import { withServer, API_KEY, makeConfig } from './helpers/test-server.js';
-import { MockDuckClient } from './helpers/mock-duck.js';
+import { withServer, API_KEY, ADMIN_TOKEN, makeConfig } from './helpers/test-server.js';
+import { MockDuckClient, PNG_1X1_B64 } from './helpers/mock-duck.js';
 import { DuckError } from '../src/duck/index.js';
 
 function rawHttpPost(baseUrl, pathname, body, extraHeaders = {}, options = {}) {
@@ -35,10 +35,18 @@ function rawHttpPost(baseUrl, pathname, body, extraHeaders = {}, options = {}) {
       (res) => {
         const headersAt = Date.now();
         let firstChunkAt = null;
+        // JSON 保活的前导空白：用全空白 chunk 计数衡量“accepted 后仍持续下行字节”。
+        let whitespaceChunks = 0;
+        let whitespaceBytes = 0;
         options.onHeaders?.({ res, req, headersAt });
         const chunks = [];
         res.on('data', (chunk) => {
           if (firstChunkAt === null) firstChunkAt = Date.now();
+          const text = chunk.toString('utf8');
+          if (text.length > 0 && text.trim() === '') {
+            whitespaceChunks += 1;
+            whitespaceBytes += text.length;
+          }
           chunks.push(chunk);
           options.onChunk?.({ res, req, chunk, firstChunkAt });
         });
@@ -48,6 +56,8 @@ function rawHttpPost(baseUrl, pathname, body, extraHeaders = {}, options = {}) {
             headers: res.headers,
             headersAt,
             firstChunkAt,
+            whitespaceChunks,
+            whitespaceBytes,
             text: Buffer.concat(chunks).toString('utf8')
           });
         });
@@ -59,6 +69,8 @@ function rawHttpPost(baseUrl, pathname, body, extraHeaders = {}, options = {}) {
               headers: res.headers,
               headersAt,
               firstChunkAt,
+              whitespaceChunks,
+              whitespaceBytes,
               text: Buffer.concat(chunks).toString('utf8')
             });
           }
@@ -132,8 +144,113 @@ test('非流式 JSON keepalive：慢响应输出前导空白且最终为合法 J
     });
     assert.equal(imgRes.status, 200);
     assert.match(imgRes.text, /^\s+\{/);
+    assert.ok(imgRes.whitespaceChunks >= 2, `accepted 后应至少两次空白保活，实际 ${imgRes.whitespaceChunks}`);
     const imgJson = JSON.parse(imgRes.text);
     assert.ok(Array.isArray(imgJson.data) && imgJson.data.length === 1);
+  });
+});
+
+test('生图 JSON keepalive：v1 与 admin 在 accepted 后慢 body 持续前导空白，最终 JSON 可 parse', async () => {
+  const duck = new MockDuckClient();
+  duck.imageBehavior = { ...duck.imageBehavior, streamDelayMs: 240 };
+  duck.enqueueChat({
+    streamDelayMs: 240,
+    images: [{ b64: PNG_1X1_B64, format: 'png', width: 1024, height: 1024 }]
+  });
+
+  const config = makeConfig({
+    upstream: { rps: 20, maxConcurrent: 4 },
+    http: { keepaliveIntervalMs: 40, preHeaderKeepaliveDelayMs: 0 }
+  });
+  await withServer({ duck, config }, async ({ baseUrl }) => {
+    const v1 = await rawHttpPost(baseUrl, '/v1/images/generations', {
+      model: 'gpt-6-luna',
+      prompt: 'slow nebula'
+    });
+    assert.equal(v1.status, 200, v1.text.slice(0, 200));
+    assert.match(v1.text, /^\s+\{/);
+    assert.ok(v1.whitespaceChunks >= 2, `v1 生图应至少两次空白保活，实际 ${v1.whitespaceChunks}`);
+    assert.equal(JSON.parse(v1.text).data.length, 1);
+
+    const admin = await rawHttpPost(
+      baseUrl,
+      '/admin/api/images/generate',
+      { prompt: 'slow admin nebula', model: 'gpt-6-luna' },
+      { authorization: `Bearer ${ADMIN_TOKEN}` }
+    );
+    assert.equal(admin.status, 200, admin.text.slice(0, 300));
+    assert.match(admin.text, /^\s+\{/);
+    assert.ok(admin.whitespaceChunks >= 2, `管理生图应至少两次空白保活，实际 ${admin.whitespaceChunks}`);
+    const adminJson = JSON.parse(admin.text);
+    assert.ok(Array.isArray(adminJson.items) && adminJson.items.length === 1);
+  });
+});
+
+test('生图错误保活边界：前置快速 429 保留真实状态；pre-header 提交后失败为 200 + 空白 + 错误 JSON', async () => {
+  const fastConfig = makeConfig({
+    upstream: { rps: 20, maxConcurrent: 4 },
+    http: { keepaliveIntervalMs: 20, preHeaderKeepaliveDelayMs: 200 }
+  });
+  const rateLimited = () =>
+    new DuckError('rate limited before accept', {
+      status: 429,
+      type: 'rate_limit_exceeded',
+      code: 'rate_limit_exceeded'
+    });
+
+  const fastDuck = new MockDuckClient();
+  fastDuck.imageBehavior = { ...fastDuck.imageBehavior, delayMs: 20, error: rateLimited() };
+  fastDuck.enqueueChat({ delayMs: 20, error: rateLimited() });
+  await withServer({ duck: fastDuck, config: fastConfig }, async ({ baseUrl }) => {
+    const v1 = await rawHttpPost(baseUrl, '/v1/images/generations', {
+      model: 'gpt-6-luna',
+      prompt: 'fast fail image'
+    });
+    assert.equal(v1.status, 429, v1.text.slice(0, 200));
+    assert.equal(v1.whitespaceChunks, 0, 'pre-header 截止前失败不得写前导空白');
+    assert.equal(JSON.parse(v1.text).error.code, 'rate_limit_exceeded');
+
+    const admin = await rawHttpPost(
+      baseUrl,
+      '/admin/api/images/generate',
+      { prompt: 'fast fail admin image', model: 'gpt-6-luna' },
+      { authorization: `Bearer ${ADMIN_TOKEN}` }
+    );
+    assert.equal(admin.status, 429, admin.text.slice(0, 300));
+    assert.equal(admin.whitespaceChunks, 0, '管理生图前置失败不得写前导空白');
+    assert.equal(JSON.parse(admin.text).error.code, 'rate_limit_exceeded');
+  });
+
+  const slowConfig = makeConfig({
+    upstream: { rps: 20, maxConcurrent: 4 },
+    http: { keepaliveIntervalMs: 25, preHeaderKeepaliveDelayMs: 40 }
+  });
+  const slowDuck = new MockDuckClient();
+  slowDuck.imageBehavior = { ...slowDuck.imageBehavior, delayMs: 120, error: rateLimited() };
+  slowDuck.enqueueChat({ delayMs: 120, error: rateLimited() });
+  await withServer({ duck: slowDuck, config: slowConfig }, async ({ baseUrl }) => {
+    const v1 = await rawHttpPost(baseUrl, '/v1/images/generations', {
+      model: 'gpt-6-luna',
+      prompt: 'slow fail image'
+    });
+    assert.equal(v1.status, 200, 'pre-header 提交后失败必须保持 200');
+    assert.match(v1.text, /^\s+\{/);
+    assert.ok(v1.whitespaceChunks >= 2, `提交后失败仍应有空白保活，实际 ${v1.whitespaceChunks}`);
+    const parsed = JSON.parse(v1.text);
+    assert.ok(parsed.error && typeof parsed.error.message === 'string', '必须写出完整 OpenAI 错误 JSON');
+    assert.equal(parsed.error.code, 'rate_limit_exceeded');
+
+    const admin = await rawHttpPost(
+      baseUrl,
+      '/admin/api/images/generate',
+      { prompt: 'slow fail admin image', model: 'gpt-6-luna' },
+      { authorization: `Bearer ${ADMIN_TOKEN}` }
+    );
+    assert.equal(admin.status, 200, '管理生图提交后失败必须保持 200');
+    assert.match(admin.text, /^\s+\{/);
+    const adminParsed = JSON.parse(admin.text);
+    assert.ok(adminParsed.error && typeof adminParsed.error.message === 'string');
+    assert.equal(adminParsed.error.code, 'rate_limit_exceeded');
   });
 });
 
@@ -310,6 +427,136 @@ test('Pre-header 提交后上游失败：发送规范 SSE/JSON 错误帧且上�
       await new Promise((r) => setTimeout(r, 25));
     }
     assert.equal(count502, 3, `expected 3 logged 502 entries, got ${count502}`);
+  });
+});
+
+test('压缩 JSON keepalive：/v1/compact 慢 summarize 输出前导空白且最终 JSON 合法；快速错误保留真实状态', async () => {
+  const duck = new MockDuckClient();
+  duck.enqueueSummarize({ delayMs: 260 });
+  // summarize 没有 onUpstreamAccepted 钩子，提交截止时间只有 pre-header 延迟；
+  // 提交后由 keepaliveIntervalMs 继续覆盖 body-read 阶段。
+  const config = makeConfig({ http: { keepaliveIntervalMs: 45, preHeaderKeepaliveDelayMs: 45 } });
+
+  await withServer({ duck, config }, async ({ baseUrl }) => {
+    const messages = [];
+    for (let index = 0; index < 5; index += 1) {
+      messages.push({ role: 'user', content: `第 ${index + 1} 轮：保留编号 ${index + 1}。` });
+      messages.push({ role: 'assistant', content: `已记录 ${index + 1}。` });
+    }
+    const slow = await rawHttpPost(baseUrl, '/v1/compact', {
+      model: 'gpt-6-luna',
+      messages,
+      keep_recent_messages: 2
+    });
+    assert.equal(slow.status, 200, slow.text.slice(0, 300));
+    assert.match(slow.text, /^\s+\{/);
+    assert.ok(slow.whitespaceChunks >= 2, `慢 summarize 应至少两次空白保活，实际 ${slow.whitespaceChunks}`);
+    const parsed = JSON.parse(slow.text);
+    assert.equal(parsed.object, 'compaction');
+
+    // 快速校验错误发生在 beginJsonKeepalive 之前，必须保留精确 HTTP 400。
+    const invalid = await rawHttpPost(baseUrl, '/v1/compact', { messages: [], keep_recent_messages: 2 });
+    assert.equal(invalid.status, 400);
+    assert.equal(JSON.parse(invalid.text).error.code, 'nothing_to_compact');
+  });
+});
+
+test('压缩错误保活边界：/v1/compact 前置 429 保留真实状态，提交后失败为 200 + 空白 + 错误 JSON', async () => {
+  const compactMessages = [];
+  for (let index = 0; index < 5; index += 1) {
+    compactMessages.push({ role: 'user', content: `第 ${index + 1} 轮：保留编号 ${index + 1}。` });
+    compactMessages.push({ role: 'assistant', content: `已记录 ${index + 1}。` });
+  }
+  const rateLimited = () =>
+    new DuckError('summarize rate limited', {
+      status: 429,
+      type: 'rate_limit_exceeded',
+      code: 'rate_limit_exceeded'
+    });
+
+  const fastDuck = new MockDuckClient();
+  fastDuck.enqueueSummarize({ delayMs: 20, error: rateLimited() });
+  const fastConfig = makeConfig({ http: { keepaliveIntervalMs: 20, preHeaderKeepaliveDelayMs: 200 } });
+  await withServer({ duck: fastDuck, config: fastConfig }, async ({ baseUrl }) => {
+    const fast = await rawHttpPost(baseUrl, '/v1/compact', {
+      model: 'gpt-6-luna',
+      messages: compactMessages,
+      keep_recent_messages: 2
+    });
+    assert.equal(fast.status, 429, fast.text.slice(0, 300));
+    assert.equal(fast.whitespaceChunks, 0, '压缩前置失败不得写前导空白');
+    assert.equal(JSON.parse(fast.text).error.code, 'rate_limit_exceeded');
+  });
+
+  const slowDuck = new MockDuckClient();
+  slowDuck.enqueueSummarize({ delayMs: 120, error: rateLimited() });
+  const slowConfig = makeConfig({ http: { keepaliveIntervalMs: 25, preHeaderKeepaliveDelayMs: 40 } });
+  await withServer({ duck: slowDuck, config: slowConfig }, async ({ baseUrl }) => {
+    const slow = await rawHttpPost(baseUrl, '/v1/compact', {
+      model: 'gpt-6-luna',
+      messages: compactMessages,
+      keep_recent_messages: 2
+    });
+    assert.equal(slow.status, 200, '压缩提交后失败必须保持 200');
+    assert.match(slow.text, /^\s+\{/);
+    assert.ok(slow.whitespaceChunks >= 2, `提交后失败仍应有空白保活，实际 ${slow.whitespaceChunks}`);
+    const parsed = JSON.parse(slow.text);
+    assert.ok(parsed.error && typeof parsed.error.message === 'string');
+    assert.equal(parsed.error.code, 'rate_limit_exceeded');
+  });
+});
+
+test('管理会话 compact keepalive：慢 summarize 前导空白；短会话 no-op 不进入保活', async () => {
+  const duck = new MockDuckClient();
+  duck.enqueueSummarize({ delayMs: 260 });
+  const config = makeConfig({
+    upstream: { rps: 20, maxConcurrent: 4 },
+    http: { keepaliveIntervalMs: 45, preHeaderKeepaliveDelayMs: 45 }
+  });
+
+  await withServer({ duck, config }, async ({ baseUrl }) => {
+    const created = await fetch(`${baseUrl}/admin/api/test/sessions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'keepalive compact' })
+    }).then((res) => res.json());
+    const sessionId = created.session.id;
+    for (let index = 0; index < 4; index += 1) {
+      const res = await fetch(`${baseUrl}/admin/api/test/sessions/${encodeURIComponent(sessionId)}/messages`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ content: `第 ${index + 1} 轮：保留编号 ${index + 1}。` })
+      });
+      await res.text();
+      assert.equal(res.status, 200);
+    }
+
+    const slow = await rawHttpPost(
+      baseUrl,
+      `/admin/api/test/sessions/${encodeURIComponent(sessionId)}/compact`,
+      {},
+      { authorization: `Bearer ${ADMIN_TOKEN}` }
+    );
+    assert.equal(slow.status, 200, slow.text.slice(0, 300));
+    assert.match(slow.text, /^\s+\{/);
+    assert.ok(slow.whitespaceChunks >= 2, `管理压缩应至少两次空白保活，实际 ${slow.whitespaceChunks}`);
+    assert.equal(JSON.parse(slow.text).ok, true);
+
+    // 短会话在 beginJsonKeepalive 之前就 no-op 返回。
+    const empty = await fetch(`${baseUrl}/admin/api/test/sessions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'keepalive empty' })
+    }).then((res) => res.json());
+    const noop = await rawHttpPost(
+      baseUrl,
+      `/admin/api/test/sessions/${encodeURIComponent(empty.session.id)}/compact`,
+      {},
+      { authorization: `Bearer ${ADMIN_TOKEN}` }
+    );
+    assert.equal(noop.status, 200);
+    assert.equal(noop.whitespaceChunks, 0, 'no-op 不应启动 JSON 保活');
+    assert.equal(JSON.parse(noop.text).skipped, true);
   });
 });
 

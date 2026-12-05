@@ -191,6 +191,104 @@ export async function createResponseStore({ dataDir, config = {}, logger = null 
       }
     },
 
+    async getToolset(toolsHash) {
+      if (!enabled || !db || typeof toolsHash !== 'string' || !toolsHash) return null;
+      let row;
+      try {
+        row = db.db
+          .prepare(
+            'SELECT tools_hash, tools_json, protocol_text, renderer_version, pdf_b64, pages, bytes, pdf_layout, created_at, updated_at FROM toolsets WHERE tools_hash = ?'
+          )
+          .get(toolsHash);
+      } catch (error) {
+        logger?.warn?.('responses store: getToolset failed', { error: error.message });
+        return null;
+      }
+      if (!row) return null;
+      let tools = [];
+      try {
+        tools = JSON.parse(row.tools_json);
+      } catch {
+        return null;
+      }
+      if (!Array.isArray(tools)) return null;
+      let pdfLayout = row.pdf_layout || null;
+      if (pdfLayout) {
+        try {
+          pdfLayout = JSON.parse(pdfLayout);
+        } catch {
+          // 兼容直接写入字符串的早期记录；不因此丢弃可恢复的工具定义。
+        }
+      }
+      return {
+        toolsHash: row.tools_hash,
+        tools,
+        protocolText: typeof row.protocol_text === 'string' ? row.protocol_text : '',
+        rendererVersion: row.renderer_version || null,
+        pdfB64: row.pdf_b64 || null,
+        pages: Number.isFinite(row.pages) ? row.pages : null,
+        bytes: Number.isFinite(row.bytes) ? row.bytes : null,
+        pdfLayout,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at
+      };
+    },
+
+    /**
+     * v2.66：内容寻址保存工具集（定义 + 完整协议 + 可选 tools PDF）。
+     * PDF 允许为空：生成失败也必须先保住工具定义与协议，下一轮可重试或 inline。
+     */
+    async saveToolset({
+      toolsHash,
+      tools = [],
+      protocolText = '',
+      rendererVersion = null,
+      pdfB64 = null,
+      pages = null,
+      bytes = null,
+      pdfLayout = null
+    }) {
+      if (!enabled || !db || typeof toolsHash !== 'string' || !toolsHash) return null;
+      if (!Array.isArray(tools)) return null;
+      const now = Date.now();
+      const toolsJson = JSON.stringify(safeJson(tools, []));
+      if (Buffer.byteLength(toolsJson, 'utf8') > MAX_RECORD_BYTES) {
+        logger?.warn?.('responses store: toolset too large; not stored', { toolsHash });
+        return null;
+      }
+      try {
+        db.db
+          .prepare(
+            `INSERT INTO toolsets(tools_hash, tools_json, protocol_text, renderer_version, pdf_b64, pages, bytes, pdf_layout, created_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(tools_hash) DO UPDATE SET
+               tools_json=excluded.tools_json, protocol_text=excluded.protocol_text,
+               renderer_version=excluded.renderer_version,
+               pdf_b64=COALESCE(excluded.pdf_b64, toolsets.pdf_b64),
+               pages=COALESCE(excluded.pages, toolsets.pages),
+               bytes=COALESCE(excluded.bytes, toolsets.bytes),
+               pdf_layout=COALESCE(excluded.pdf_layout, toolsets.pdf_layout),
+               updated_at=excluded.updated_at`
+          )
+          .run(
+            toolsHash,
+            toolsJson,
+            String(protocolText || ''),
+            String(rendererVersion || ''),
+            pdfB64 || null,
+            Number.isFinite(pages) ? pages : null,
+            Number.isFinite(bytes) ? bytes : null,
+            pdfLayout ? JSON.stringify(safeJson(pdfLayout, null)) : null,
+            now,
+            now
+          );
+        return { toolsHash, pages, bytes };
+      } catch (error) {
+        logger?.warn?.('responses store: saveToolset failed', { error: error.message, toolsHash });
+        return null;
+      }
+    },
+
     async getContextPdf(scopeKey) {
       if (!enabled || !db || typeof scopeKey !== 'string' || !scopeKey) return null;
       let row;
@@ -432,7 +530,21 @@ export async function createResponseStore({ dataDir, config = {}, logger = null 
           .prepare('DELETE FROM conversation_state WHERE expires_at IS NOT NULL AND expires_at <= ?')
           .run(now);
         const pdfs = db.db.prepare('DELETE FROM context_pdfs WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now);
-        return (responses.changes || 0) + (conversations.changes || 0) + (pdfs.changes || 0);
+        // v2.66：只清理未被 responses / conversation_state 引用的 toolset，避免删掉活跃链的工具定义。
+        const toolsets = db.db
+          .prepare(
+            `DELETE FROM toolsets
+              WHERE updated_at < ?
+                AND tools_hash NOT IN (SELECT tools_hash FROM responses WHERE tools_hash IS NOT NULL)
+                AND tools_hash NOT IN (SELECT tools_hash FROM conversation_state WHERE tools_hash IS NOT NULL)`
+          )
+          .run(now - 30 * 24 * 60 * 60 * 1000);
+        return (
+          (responses.changes || 0) +
+          (conversations.changes || 0) +
+          (pdfs.changes || 0) +
+          (toolsets.changes || 0)
+        );
       } catch (error) {
         logger?.warn?.('responses store: prune failed', { error: error.message });
         return 0;
