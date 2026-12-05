@@ -195,8 +195,31 @@ function safeHttpUrl(value) {
 }
 
 /**
+ * 重排来源：**被模型正文实际引用的放前面**（保持引用出现顺序），其余按上游顺序补齐。
+ *
+ * 上游 `citations` 常返回远超 `count` 的候选（实测一次查询给出 10+ 条，模型只引用其中 5 条）。
+ * 若直接取上游前 N 条，被引用的条目会被截掉，`summary` 全部落空——这是实测发现的真实缺陷。
+ */
+export function orderSourcesForResults(sources, citations) {
+  const list = Array.isArray(sources) ? sources.filter(Boolean) : [];
+  const cited = Array.isArray(citations) ? citations.filter(Boolean) : [];
+  const keyOf = (item) => String(item?.url || item?.link || '');
+  const ordered = [];
+  const seen = new Set();
+  const push = (item) => {
+    const key = keyOf(item);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    ordered.push(item);
+  };
+  for (const item of cited) push(item);
+  for (const item of list) push(item);
+  return ordered;
+}
+
+/**
  * `sources` → DeepSeek `results[]`。
- * 去重按规范化 URL，保持上游给出的顺序（= 相关性顺序），再按 count 截断。
+ * 去重按规范化 URL，保持传入顺序（调用方应先用 `orderSourcesForResults` 排序），再按 count 截断。
  */
 export function mapSourcesToResults(sources, { count, summaries }) {
   const seen = new Set();
@@ -281,7 +304,8 @@ export async function runDuckSearch(ctx, params, deps = {}) {
   );
 
   const summaries = extractSummaries(result?.content || '');
-  const results = mapSourcesToResults(result?.sources, { count: params.count, summaries });
+  const orderedSources = orderSourcesForResults(result?.sources, result?.citations);
+  const results = mapSourcesToResults(orderedSources, { count: params.count, summaries });
 
   if (params.needContent && results.length) {
     const settings = config.webTools || {};
@@ -318,4 +342,11 @@ export async function runDuckSearch(ctx, params, deps = {}) {
   };
 }
 
-export default { runDuckSearch, buildSearchPrompt, extractSummaries, mapSourcesToResults, resolveSearchModel };
+export default {
+  runDuckSearch,
+  buildSearchPrompt,
+  extractSummaries,
+  mapSourcesToResults,
+  orderSourcesForResults,
+  resolveSearchModel
+};

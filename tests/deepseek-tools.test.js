@@ -15,7 +15,7 @@ import http from 'node:http';
 import { withServer, makeConfig, v1Request, request, apiHeaders } from './helpers/test-server.js';
 import { MockDuckClient } from './helpers/mock-duck.js';
 import { isPrivateAddress } from '../src/web-tools/url-policy.js';
-import { extractSummaries, mapSourcesToResults } from '../src/web-tools/search-provider.js';
+import { extractSummaries, mapSourcesToResults, orderSourcesForResults } from '../src/web-tools/search-provider.js';
 
 const SOURCES = [
   {
@@ -648,4 +648,58 @@ test('mapSourcesToResults: count 上限生效', () => {
     title: `p${index}`
   }));
   assert.equal(mapSourcesToResults(sources, { count: 2, summaries: new Map() }).length, 2);
+});
+
+test('orderSourcesForResults: 被引用的来源优先，避免被 count 截掉', () => {
+  // 实测形态：上游给出 10+ 条候选，模型只引用了第 1/2/7/9/10 条。
+  const sources = Array.from({ length: 10 }, (_, index) => ({
+    id: index + 1,
+    url: `https://site${index + 1}.example/p`,
+    title: `p${index + 1}`
+  }));
+  const citations = [sources[0], sources[1], sources[6], sources[8], sources[9]];
+  const ordered = orderSourcesForResults(sources, citations);
+  assert.deepEqual(
+    ordered.slice(0, 5).map((item) => item.id),
+    [1, 2, 7, 9, 10]
+  );
+  // 未引用的按上游顺序补齐在后，整体长度不变
+  assert.equal(ordered.length, 10);
+  assert.deepEqual(
+    ordered.slice(5).map((item) => item.id),
+    [3, 4, 5, 6, 8]
+  );
+
+  // 引用列表为空 / 缺失 → 退回上游顺序
+  assert.deepEqual(
+    orderSourcesForResults(sources, []).map((item) => item.id),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  );
+  assert.equal(orderSourcesForResults(null, null).length, 0);
+
+  // 同一条被引用两次且来源列表也有 → 只保留一份
+  const twice = orderSourcesForResults(sources.slice(0, 2), [sources[1], sources[1]]);
+  assert.deepEqual(twice.map((item) => item.id), [2, 1]);
+});
+
+test('orderSourcesForResults + mapSourcesToResults: summary 不再因截断丢失', () => {
+  const sources = Array.from({ length: 6 }, (_, index) => ({
+    id: index + 1,
+    url: `https://site${index + 1}.example/p`,
+    title: `p${index + 1}`
+  }));
+  // 模型只引用了靠后的 5、6 两条
+  const citations = [sources[4], sources[5]];
+  const summaries = new Map([
+    ['5', 'S5'],
+    ['6', 'S6']
+  ]);
+  const results = mapSourcesToResults(orderSourcesForResults(sources, citations), {
+    count: 2,
+    summaries
+  });
+  assert.deepEqual(
+    results.map((item) => item.summary),
+    ['S5', 'S6']
+  );
 });

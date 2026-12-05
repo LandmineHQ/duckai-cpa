@@ -1637,33 +1637,69 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 - `src/web-tools/params.js`：参数校验（中文消息带范围）；
 - `src/web-tools/url-policy.js`：SSRF 策略（IPv4/IPv6 全段 + IPv4-mapped + 逐跳重定向复核）；
 - `src/web-tools/fetch-document.js`：抓取 + 转换（`redirect:'manual'`、流式 `maxBytes`、charset 嗅探、Readability 失败回退 body）；
-- `src/web-tools/search-provider.js`：`citations` → `results[]` 映射、摘要 JSON 提取、并发 `need_content`；
+- `src/web-tools/search-provider.js`：`citations` → `results[]` 映射（含 `orderSourcesForResults` 的被引用优先排序）、摘要 JSON 提取、并发 `need_content`；
 - `src/web-tools/index.js` + `src/app/routes/v1/tools.js`：handler 与路由注册。
 
 ### 2.69.4 已验证（离线）
 
 | 命令 | 结果 |
 | --- | --- |
-| `node --test --test-isolation=none tests/deepseek-tools.test.js` | **31 / 31 PASS** |
+| `node --test --test-isolation=none tests/deepseek-tools.test.js` | **33 / 33 PASS** |
 | `node --test --test-isolation=none tests/duck-client.test.js tests/duck-contract-and-pdf.test.js` | **19 / 19 PASS**（含新增「未请求时不注入」「两 toolChoice 共存」） |
 | `node --test --test-isolation=none tests/continuation-v235.test.js` | **3 / 3 PASS**（含新增「首轮带 toolChoice、续传剥掉 metadata」） |
 | `npm run build:web` | 成功（`web/assets/index-ZpXUFaQJ.js` 851.85 kB） |
 | `node scripts/build-check.mjs` | **16 passed, 0 failed** |
-| `npm test` | **657 / 657 PASS，fail 0**（duration 313.99 s） |
+| `npm test` | **659 / 659 PASS，fail 0**（duration 306.6 s） |
 
-覆盖点：参数全范围错误码、401、`tool_disabled`、`model_not_supported`（含可用模型清单）、`citations` 映射与去重、`count` 截断、空 `citations`、摘要 JSON 非法时留空、`need_content` 抓取与单条失败降级、HTML→Markdown、纯文本、逐跳重定向、重定向超限、非 2xx、429 + `Retry-After`、`maxBytes`、`maxContentChars` 截断、不支持内容类型、默认拒绝内网（SSRF）、IPv4/IPv6 地址段判定。
+覆盖点：参数全范围错误码、401、`tool_disabled`、`model_not_supported`（含可用模型清单）、`citations` 映射与去重、`count` 截断、被引用优先排序、空 `citations`、摘要 JSON 非法时留空、`need_content` 抓取与单条失败降级、HTML→Markdown、纯文本、逐跳重定向、重定向超限、非 2xx、429 + `Retry-After`、`maxBytes`、`maxContentChars` 截断、不支持内容类型、默认拒绝内网（SSRF）、IPv4/IPv6 地址段判定。
 
-### 2.69.5 未验证（BLOCKED）
+### 2.69.5 真实上游实测（2026-12-05，`scripts/probe-websearch.mjs` + `scripts/probe-tools-search.mjs`）
 
-- **真实上游 `live-check` 未运行**：会消耗匿名额度，需用户显式确认。
-- 因此以下均未在真实 `duck.ai` 上确认：
-  - `metadata.toolChoice.WebSearch = true` 的真实返回（形状取自 `docs/PROTOCOL.md` §4.3 的既有抓包，非本次实测）；
-  - `citations` 的真实条数与 `published` 字段填充率；
-  - 模型是否稳定按提示词输出末尾摘要 JSON（解析失败时 `summary:""`，功能可用但不完整）。
-- Fetch 端的 `allowPrivateNetwork:false` 默认值只做了单元验证；未在真实公网页面（含 Cloudflare 挑战页、JS 渲染站点）上测过 Readability 抽取质量。
+用户授权消耗匿名额度后，经 `http://127.0.0.1:10808` 代理对真实 duck.ai 执行了两段探针。**网络前提**：直连出口被 `HTTP 451 ERR_COUNTRY_NOT_SUPPORTED` 拒绝；Node 的 `fetch` **不读** `HTTP_PROXY`/`HTTPS_PROXY` 环境变量，两支探针都显式传 `config.proxy`（可用 `PROBE_PROXY` 覆盖）。
+
+**协议层（`probe-websearch.mjs`）**
+
+| 观测项 | 实测值 |
+| --- | --- |
+| 实际发出的 `metadata` | `{"toolChoice":{"WebSearch":true}}` |
+| 上游接受情况 | `canUseTools=true`，未报 4xx |
+| `toolCalls` / `toolResults` | `1 ["WebSearch"]` / `1` |
+| `onSearchResults` 流式回调次数 | 5 |
+| `result.sources` / `result.citations` | 5 / 1 |
+| `citations[0]` 真实形状 | `{id,url,title,domain,rootDomain,published:"September 01, 2024",chunkIds}` |
+| `published` 填充率 | 4 / 5（形如 `"September 01, 2024"`，非 ISO；`toIsoDate` 经 `new Date()` 可正确转成 `2024-09-01`） |
+| `siteName` 填充率 | **0 / 5** |
+| `snippet` 填充率 | **0 / 5** |
+
+结论：`site_name` 回落 `domain`、`snippet` 回落 `summary` 前 200 字符是**必要设计**，不是过度防御——上游这两个字段稳定为空。
+
+**全链路（`probe-tools-search.mjs`，查询「Vue 3.5 主要新特性」，`count:5`）**
+
+| 观测项 | 实测值 |
+| --- | --- |
+| `runDuckSearch` 耗时 | 13644 ms（另一次 16515 ms） |
+| `model` | `gpt-6-luna` |
+| 模型回复长度 | 1269 字符，末尾确实输出了 `{"summaries":[...]}` 代码块 |
+| `results` 条数 | 5 |
+| **`summary` 填充率（修复后）** | **5 / 5** |
+| `need_content` 本地抓取 | **5 / 5 成功，零 `fetch_error`** |
+| 抓取正文长度 | 2540–18848 字符，`truncated` 全 `false` |
+| Readability 抽出的 title | 与上游 title 一致或更完整（如 `"Announcing Vue 3.5 | The Vue Point"`） |
+
+**实测驱动的修复：`orderSourcesForResults`（被引用优先）**
+
+首轮探针暴露 `summary` 只有 **2/5**。根因不在提示词：上游 `citations` 一次给出 10 条候选，模型正文只引用了编号 `1、2、7、9、10` 的 5 条，而原实现直接取 `sources` 前 `count` 条，把被引用的靠后条目截掉，其 `summary` 全部落空（重测那一轮引用的 `1、2、8、9、20` 同理，其中 `20` 号必然落在前 5 条之外）。
+
+修复：新增 `orderSourcesForResults(sources, citations)`，把 `result.citations`（正文实际引用、按 `CITATION_MARKER_RE` 顺序）排到前面，未引用的候选按上游顺序补齐，再做 `count` 截断。用实测形态（10 条候选 + 引用 `[1,2,7,9,10]`）补了 2 个单测。重测后 `summary` 由 2/5 升至 **5/5**。
+
+**仍未覆盖**
+
+- Cloudflare 挑战页、纯 JS 渲染站点的 Readability 抽取质量未实测；
+- 真实上游 409 `continuation-restart-required` 的兜底重启未实测（`CONTINUATION_BODY_ALLOWED_KEYS` 不含 `metadata`、continuation/fallback body 均显式 `delete metadata`、`tests/continuation-v235.test.js` 已有离线结构断言）；
+- `/v1/tools/search|fetch` 未经由 HTTP 网关端到端跑过（探针直接调用 `runDuckSearch` / `fetchDocument`，路由与鉴权由离线用例覆盖）。
 
 ### 2.69.6 全量回归
 
-`npm test`（`--test-isolation=none --test-concurrency=1`）：**657 / 657 PASS，fail 0**，duration 313.99 s。
+`npm test`（`--test-isolation=none --test-concurrency=1`）：**659 / 659 PASS，fail 0**，duration 306.6 s。
 
-基线 623（`ce2c877`），本次新增 34 例：`tests/deepseek-tools.test.js` 31 例 + `duck-client.test.js` 2 例（未请求时不注入 / 两 toolChoice 共存）+ `continuation-v235.test.js` 1 例（首轮带 toolChoice、续传剥掉 metadata）。
+基线 623（`ce2c877`），本次新增 36 例：`tests/deepseek-tools.test.js` 33 例 + `duck-client.test.js` 2 例（未请求时不注入 / 两 toolChoice 共存）+ `continuation-v235.test.js` 1 例（首轮带 toolChoice、续传剥掉 metadata）。其中 `deepseek-tools.test.js` 的 2 例（`orderSourcesForResults` 的被引用优先排序、`summary` 不因截断丢失）来自 2.69.5 的真实上游实测：首轮实测暴露 `summary` 仅 2/5，修复后重测为 5/5。
