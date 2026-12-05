@@ -34,6 +34,15 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
+      # 上下文 PDF / client tools PDF 渲染中文需要 CJK 字体（缺失时按设计返回
+      # 502 summary_pdf_render_failed）。Ubuntu runner 默认不带，这里显式安装
+      # fonts-wqy-zenhei；其安装路径命中 src/openai/context-pdf.js 的候选列表。
+      - name: Install CJK fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
+          fc-list | grep -i zenhei | head -3
+
       - name: Build web application
         run: npm run build:web
 
