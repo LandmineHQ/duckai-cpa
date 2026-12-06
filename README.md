@@ -14,9 +14,12 @@
 
 **Repository:** <https://github.com/LandmineHQ/duckai-cpa> · **Docs:** <https://landminehq.github.io/duckai-cpa/> · **Actions:** <https://github.com/LandmineHQ/duckai-cpa/actions>
 
-![DuckAI CPA admin overview](docs/assets/admin-overview.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/svg/hero-gateway-dark.svg">
+  <img src="docs/assets/svg/hero-gateway-light.svg" alt="DuckAI CPA — any OpenAI client on the left, a minimal chat dialog with web search, image generation and send in the middle, identity / session / protocol layers feeding duck.ai on the right." width="100%">
+</picture>
 
-*Admin console overview: upstream health, queue/RPS, usage, model catalog, request logs and identity routing.*
+*One gateway, two jobs: the chat surface Duck.ai speaks, and the OpenAI protocol your tools already expect.*
 
 [Features](#-key-features) • [Models](#-supported-models) • [Quick Start](#-quick-start) • [Client Integrations](#-client-integrations) • [Architecture](#-architecture) • [Configuration](#-configuration) • [Security](#-security--reliability)
 
@@ -31,6 +34,49 @@ It ships with a complete self-hosted control plane: identity pool management, su
 ---
 
 ## ✨ Key Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/svg/feature-openai-bridge-dark.svg">
+  <img src="docs/assets/svg/feature-openai-bridge-light.svg" alt="Four OpenAI endpoints converge on one normaliser that emits SSE deltas, web citations, image context and client tool calls." width="100%">
+</picture>
+
+**One OpenAI surface, four modalities**<br>
+Chat Completions, Responses, Images and Compact share one normaliser: streaming deltas, `url_citation` annotations, replayed image parts and client `tool_calls` come out of the same place.
+</td>
+<td width="50%" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/svg/feature-identity-pool-dark.svg">
+  <img src="docs/assets/svg/feature-identity-pool-light.svg" alt="A session binds to one identity: free models route to anonymous identities, paid models to subscribed ones, cooling identities are skipped and subscriptions renew automatically." width="100%">
+</picture>
+
+**Two pools, one binding**<br>
+Free models route to anonymous identities, paid models to subscription-bound ones. Cooling identities are skipped without breaking existing sessions, and refresh tokens renew before expiry.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/svg/feature-session-pdf-dark.svg">
+  <img src="docs/assets/svg/feature-session-pdf-light.svg" alt="Past the 20k character limit, older turns become conversation-context.pdf and the tool protocol becomes client-tools.pdf; the current turn stays text." width="100%">
+</picture>
+
+**Byte-stable sessions, PDF context**<br>
+Past Duck.ai's 20k-character input limit, older turns become `conversation-context.pdf` and the tool protocol `client-tools.pdf`, while the current turn stays text. The upstream prefix never shifts, so nothing is recompressed twice.
+</td>
+<td width="50%" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/svg/feature-admin-console-dark.svg">
+  <img src="docs/assets/svg/feature-admin-console-light.svg" alt="The admin console: upstream health and queue, token usage, session history with PDF and tool entries, and a masked egress address." width="100%">
+</picture>
+
+**A console, not just an endpoint**<br>
+Upstream health, queue and RPS, identity pool, subscriptions, session history, request logs, token usage and a connection-test playground all live in one self-hosted process.
+</td>
+</tr>
+</table>
 
 ### API surface
 

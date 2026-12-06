@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="t d">
+  <title id="t">DuckAI CPA — 极简对话框，把 Duck.ai 暴露为 OpenAI 兼容接口</title>
+  <desc id="d">左侧为任意 OpenAI 客户端，中间为含联网搜索、生图与发送按钮的对话框，右侧经身份、会话与协议层接入 duck.ai。</desc>
+<defs>
+  <linearGradient id="canvas" x1="0" y1="0" x2="0.35" y2="1">
+    <stop offset="0" stop-color="#fffaf5"/>
+    <stop offset="1" stop-color="#fdf4ea"/>
+  </linearGradient>
+  <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+    <stop offset="0" stop-color="#f97316" stop-opacity="0.20"/>
+    <stop offset="0.55" stop-color="#f97316" stop-opacity="0.06666666666666667"/>
+    <stop offset="1" stop-color="#f97316" stop-opacity="0"/>
+  </radialGradient>
+  <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="2" r="1.05" fill="#d8c5b6" fill-opacity="0.30"/>
+  </pattern>
+  <linearGradient id="sendFill" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#f97316"/>
+    <stop offset="1" stop-color="#ea580c"/>
+  </linearGradient>
+  <filter id="softShadow" x="-12%" y="-12%" width="124%" height="130%">
+    <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#241a14" flood-opacity="0.14"/>
+  </filter>
+  <marker id="arrowBrand" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="5.4" markerHeight="5.4" orient="auto-start-reverse">
+    <path d="M1.6 1.6L8.4 5l-6.8 3.4" fill="none" stroke="#f97316" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+  <marker id="arrowMuted" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+    <path d="M1.8 1.8L8.2 5l-6.4 3.2" fill="none" stroke="#d9c5b4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs>
+  <rect width="1200" height="520" fill="url(#canvas)"/>
+  <rect width="1200" height="520" fill="url(#dots)"/>
+  <ellipse cx="608" cy="252" rx="330" ry="205" fill="url(#glow)"/>
+  <g transform="translate(36 22) scale(0.41)"><rect width="64" height="64" rx="18" fill="#f97316"/><path d="M20 27c0-8.284 6.716-15 15-15 7.18 0 13.166 5.046 14.66 11.78L53 25.5c1.94 1.223 1.94 4.06 0 5.283l-3.34 2.106C48.83 39.748 42.9 45 36 45H20V27Z" fill="#FFF7ED"/><circle cx="41.5" cy="27.5" r="2.5" fill="#1C1917"/><path d="M20 37h16c2.761 0 5 2.239 5 5s-2.239 5-5 5H20V37Z" fill="#FED7AA"/><path d="M17 32h10c2.209 0 4 1.791 4 4v8c0 2.209-1.791 4-4 4H17V32Z" fill="#FDBA74"/><path d="M20 32c0-2.209 1.791-4 4-4h6v8H20v-4Z" fill="#F97316"/></g>
+  <text x="74" y="37" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="19" font-weight="800" letter-spacing="-0.4" fill="#241a14" text-anchor="start">DuckAI CPA</text>
+  <text x="74" y="54" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="500" fill="#8c7b6e" text-anchor="start">Duck.ai 的 OpenAI 兼容网关</text>
+  <rect x="974" y="26" width="94" height="22" rx="11" fill="#fff1e6" stroke="#fdba74" stroke-width="1"/><circle cx="987" cy="37" r="3" fill="#f97316"/><text x="996" y="40.24" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9" font-weight="700" fill="#f97316" text-anchor="start">SSE STREAM</text>
+  <rect x="1076" y="26" width="88" height="22" rx="11" fill="#fdf7f1" stroke="#e8d8cc" stroke-width="1"/><text x="1086" y="40.24" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9" font-weight="700" fill="#5f4f43" text-anchor="start">SELF-HOSTED</text>
+  <rect x="36" y="132" width="212" height="72" rx="14" fill="#ffffff" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="52" y="152" width="32" height="32" rx="10" fill="#fff1e6"/>
+  <g transform="translate(60 160) scale(0.67)" fill="none" stroke="#f97316" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.6"/><path d="M7.6 10.2l2.4 2-2.4 2"/><path d="M13 14.2h3.6"/></g>
+  <text x="96" y="165" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="650" fill="#241a14" text-anchor="start">OpenAI SDK</text>
+  <text x="96" y="183" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="500" fill="#8c7b6e" text-anchor="start">chat · responses</text>
+  <rect x="36" y="220" width="212" height="72" rx="14" fill="#ffffff" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="52" y="240" width="32" height="32" rx="10" fill="#f5ede4"/>
+  <g transform="translate(60 248) scale(0.67)" fill="none" stroke="#f97316" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.6 4.6 1.7-4.6 1.7L12 16.1l-1.7-4.6L5.7 9.8l4.6-1.7z"/><path d="M18.4 15.2l.8 2.1 2.1.8-2.1.8-.8 2.1-.8-2.1-2.1-.8 2.1-.8z"/></g>
+  <text x="96" y="253" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="650" fill="#241a14" text-anchor="start">Agent 与 CLI</text>
+  <text x="96" y="271" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="500" fill="#8c7b6e" text-anchor="start">tools · 流式</text>
+  <rect x="36" y="308" width="212" height="72" rx="14" fill="#ffffff" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="52" y="328" width="32" height="32" rx="10" fill="#f5ede4"/>
+  <g transform="translate(60 336) scale(0.67)" fill="none" stroke="#f97316" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="12" rx="2.2"/><path d="M9 21h6"/><path d="M12 17v4"/></g>
+  <text x="96" y="341" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="650" fill="#241a14" text-anchor="start">桌面客户端</text>
+  <text x="96" y="359" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="500" fill="#8c7b6e" text-anchor="start">Chatbox · Cherry</text>
+  <path d="M248 168H272M248 256H272M248 340H272M272 168V340" fill="none" stroke="#d9c5b4" stroke-width="1.3" stroke-linecap="round"/>
+  <path d="M272 256H378" fill="none" stroke="#f97316" stroke-width="1.6" stroke-linecap="round" marker-end="url(#arrowBrand)"/>
+  <text x="325" y="243" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9.5" font-weight="600" fill="#8c7b6e" text-anchor="middle">POST /v1/*</text>
+  <rect x="386" y="112" width="444" height="288" rx="20" fill="#ffffff" stroke="#e8d8cc" stroke-width="1" filter="url(#softShadow)"/>
+  <g transform="translate(406 127) scale(0.38)"><rect width="64" height="64" rx="18" fill="#f97316"/><path d="M20 27c0-8.284 6.716-15 15-15 7.18 0 13.166 5.046 14.66 11.78L53 25.5c1.94 1.223 1.94 4.06 0 5.283l-3.34 2.106C48.83 39.748 42.9 45 36 45H20V27Z" fill="#FFF7ED"/><circle cx="41.5" cy="27.5" r="2.5" fill="#1C1917"/><path d="M20 37h16c2.761 0 5 2.239 5 5s-2.239 5-5 5H20V37Z" fill="#FED7AA"/><path d="M17 32h10c2.209 0 4 1.791 4 4v8c0 2.209-1.791 4-4 4H17V32Z" fill="#FDBA74"/><path d="M20 32c0-2.209 1.791-4 4-4h6v8H20v-4Z" fill="#F97316"/></g>
+  <rect x="440" y="124" width="121" height="30" rx="15" fill="#fdf7f1" stroke="#e8d8cc" stroke-width="1"/>
+  <text x="452" y="143" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="11" font-weight="600" fill="#241a14" text-anchor="start">gpt-6-luna</text>
+  <g transform="translate(537 133) scale(0.5)" fill="none" stroke="#8c7b6e" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l5 5 5-5"/></g>
+  <text x="573" y="143" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9.5" font-weight="500" fill="#8c7b6e" text-anchor="start">+9 个模型</text>
+  <rect x="731" y="127" width="79" height="24" rx="12" fill="#eafaf0" stroke="#bbf7d0" stroke-width="1"/><circle cx="744" cy="139" r="3" fill="#16a34a"/><text x="753" y="142.42" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="9.5" font-weight="700" fill="#16a34a" text-anchor="start">SSE 流式</text>
+  <path d="M386 166H830" fill="none" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="563" y="180" width="247" height="36" rx="12" fill="#fff1e6" stroke="#fdba74" stroke-width="1"/>
+  <text x="578" y="203" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500" fill="#241a14" text-anchor="start">总结这个仓库，并生成一张封面图。</text>
+  <rect x="406" y="228" width="366" height="64" rx="12" fill="#fdf7f1" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="422" y="244" width="300" height="7" rx="3.5" fill="#e8d8cc"/>
+  <rect x="422" y="258" width="330" height="7" rx="3.5" fill="#e8d8cc"/>
+  <rect x="422" y="272" width="196" height="7" rx="3.5" fill="#fdba74"/>
+  <rect x="626" y="269" width="3" height="15" rx="1.5" fill="#f97316"/>
+  <rect x="406" y="304" width="404" height="80" rx="16" fill="#ffffff" stroke="#d9c5b4" stroke-width="1"/>
+  <text x="422" y="330" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="500" fill="#8c7b6e" text-anchor="start">输入任意问题，或添加附件…</text>
+  <rect x="693" y="314" width="101" height="24" rx="12" fill="#fdf7f1" stroke="#e8d8cc" stroke-width="1"/><g transform="translate(701 320.5) scale(0.46)" fill="none" stroke="#5f4f43" stroke-width="3.71" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5h6.2L18 8.3V20a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M13 3.5V8.6h4.7"/><path d="M9.2 12.6h5.6"/><path d="M9.2 16.2h4"/></g><text x="718" y="329.24" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9" font-weight="600" fill="#5f4f43" text-anchor="start">context.pdf</text>
+  <path d="M418 348H798" fill="none" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="418" y="352" width="88" height="26" rx="13" fill="#fff1e6" stroke="#fdba74" stroke-width="1"/><g transform="translate(428 358.5) scale(0.54)" fill="none" stroke="#f97316" stroke-width="3.14" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5a9.5 9.5 0 1 0 0 19 9.5 9.5 0 0 0 0-19Z"/><path d="M2.8 12h18.4"/><path d="M12 2.5c2.4 2.5 3.8 5.9 3.8 9.5S14.4 19 12 21.5c-2.4-2.5-3.8-5.9-3.8-9.5S9.6 5 12 2.5Z"/></g><text x="447" y="368.96" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="650" fill="#f97316" text-anchor="start">联网搜索</text>
+  <rect x="514" y="352" width="64" height="26" rx="13" fill="#fdf7f1" stroke="#e8d8cc" stroke-width="1"/><g transform="translate(524 358.5) scale(0.54)" fill="none" stroke="#5f4f43" stroke-width="3.14" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.6"/><path d="M3.5 16.2l4.6-4.6 3.4 3.4 3-3 5 5"/><circle cx="8.8" cy="9.2" r="1.4"/></g><text x="543" y="368.96" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="650" fill="#5f4f43" text-anchor="start">生图</text>
+  <rect x="725" y="350" width="73" height="28" rx="14" fill="url(#sendFill)"/>
+  <g transform="translate(738 356) scale(0.58)" fill="none" stroke="#ffffff" stroke-width="3.26" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19.4V5"/><path d="M5.9 11.1L12 5l6.1 6.1"/></g>
+  <text x="758" y="368" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="start">发送</text>
+  <rect x="886" y="130" width="278" height="52" rx="12" fill="#ffffff" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="886" y="144" width="3" height="24" rx="1.5" fill="#f97316" opacity="0.7"/>
+  <text x="902" y="153" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="650" fill="#241a14" text-anchor="start">多身份池与订阅</text>
+  <text x="902" y="169" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9.5" font-weight="500" fill="#8c7b6e" text-anchor="start">免费 · 付费 · 冷却</text>
+  <rect x="886" y="196" width="278" height="52" rx="12" fill="#ffffff" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="886" y="210" width="3" height="24" rx="1.5" fill="#f97316" opacity="0.7"/>
+  <text x="902" y="219" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="650" fill="#241a14" text-anchor="start">会话与双 PDF</text>
+  <text x="902" y="235" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9.5" font-weight="500" fill="#8c7b6e" text-anchor="start">前缀逐字节稳定</text>
+  <rect x="886" y="262" width="278" height="52" rx="12" fill="#ffffff" stroke="#e8d8cc" stroke-width="1"/>
+  <rect x="886" y="276" width="3" height="24" rx="1.5" fill="#f97316" opacity="0.7"/>
+  <text x="902" y="285" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="650" fill="#241a14" text-anchor="start">原生协议层</text>
+  <text x="902" y="301" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9.5" font-weight="500" fill="#8c7b6e" text-anchor="start">挑战 · SSE · 续传</text>
+  <path d="M830 256H858M858 156V288" fill="none" stroke="#d9c5b4" stroke-width="1.3" stroke-linecap="round"/>
+  <path d="M858 156H882" fill="none" stroke="#d9c5b4" stroke-width="1.3" stroke-linecap="round" marker-end="url(#arrowMuted)"/>
+  <path d="M858 222H882" fill="none" stroke="#d9c5b4" stroke-width="1.3" stroke-linecap="round" marker-end="url(#arrowMuted)"/>
+  <path d="M858 288H882" fill="none" stroke="#d9c5b4" stroke-width="1.3" stroke-linecap="round" marker-end="url(#arrowMuted)"/>
+  <path d="M940 314V322M1025 314V322M1110 314V322M940 322H1110" fill="none" stroke="#d9c5b4" stroke-width="1.3" stroke-linecap="round"/>
+  <path d="M1025 322V326" fill="none" stroke="#d9c5b4" stroke-width="1.3" marker-end="url(#arrowMuted)"/>
+  <rect x="940" y="330" width="170" height="56" rx="16" fill="#ffffff" stroke="#fdba74" stroke-width="1"/>
+  <g transform="translate(954 346) scale(0.38)"><rect width="64" height="64" rx="18" fill="#f97316"/><path d="M20 27c0-8.284 6.716-15 15-15 7.18 0 13.166 5.046 14.66 11.78L53 25.5c1.94 1.223 1.94 4.06 0 5.283l-3.34 2.106C48.83 39.748 42.9 45 36 45H20V27Z" fill="#FFF7ED"/><circle cx="41.5" cy="27.5" r="2.5" fill="#1C1917"/><path d="M20 37h16c2.761 0 5 2.239 5 5s-2.239 5-5 5H20V37Z" fill="#FED7AA"/><path d="M17 32h10c2.209 0 4 1.791 4 4v8c0 2.209-1.791 4-4 4H17V32Z" fill="#FDBA74"/><path d="M20 32c0-2.209 1.791-4 4-4h6v8H20v-4Z" fill="#F97316"/></g>
+  <text x="986" y="356" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#241a14" text-anchor="start">duck.ai</text>
+  <text x="986" y="371" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9" font-weight="500" fill="#8c7b6e" text-anchor="start">/duckchat/v1</text>
+  <path d="M36 428H1164" fill="none" stroke="#e8d8cc" stroke-width="1"/>
+  <g transform="translate(44 452) scale(0.58)" fill="none" stroke="#f97316" stroke-width="2.91" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.6"/><path d="M7.6 10.2l2.4 2-2.4 2"/><path d="M13 14.2h3.6"/></g>
+  <text x="66" y="464" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="550" fill="#5f4f43" text-anchor="start">OpenAI 兼容 API</text>
+  <g transform="translate(326 452) scale(0.58)" fill="none" stroke="#f97316" stroke-width="2.91" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.6l8.4 4.3-8.4 4.3-8.4-4.3z"/><path d="M3.6 12.4L12 16.7l8.4-4.3"/><path d="M3.6 16.4L12 20.7l8.4-4.3"/></g>
+  <text x="348" y="464" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="550" fill="#5f4f43" text-anchor="start">双池身份路由</text>
+  <g transform="translate(608 452) scale(0.58)" fill="none" stroke="#f97316" stroke-width="2.91" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5h6.2L18 8.3V20a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M13 3.5V8.6h4.7"/><path d="M9.2 12.6h5.6"/><path d="M9.2 16.2h4"/></g>
+  <text x="630" y="464" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="550" fill="#5f4f43" text-anchor="start">客户端工具与 PDF</text>
+  <g transform="translate(890 452) scale(0.58)" fill="none" stroke="#f97316" stroke-width="2.91" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6.2" rx="7.6" ry="2.9"/><path d="M4.4 6.2v11.6c0 1.6 3.4 2.9 7.6 2.9s7.6-1.3 7.6-2.9V6.2"/><path d="M4.4 12c0 1.6 3.4 2.9 7.6 2.9s7.6-1.3 7.6-2.9"/></g>
+  <text x="912" y="464" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="550" fill="#5f4f43" text-anchor="start">SQLite · 管理控制台</text>
+  <path d="M318 446V474" stroke="#e8d8cc" stroke-width="1"/>
+  <path d="M600 446V474" stroke="#e8d8cc" stroke-width="1"/>
+  <path d="M882 446V474" stroke="#e8d8cc" stroke-width="1"/>
+</svg>

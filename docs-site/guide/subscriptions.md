@@ -11,6 +11,11 @@ Duck.ai 的付费模型/更高额度依赖 DuckDuckGo 登录态。DuckAI CPA 用
 | 绑定（binding） | 身份 ↔ 订阅的关系；付费模型只路由到已绑定的订阅身份 |
 | 冷却（cooldown） | 上游额度耗尽后的临时禁用窗口 |
 
+<ThemedSvg
+  name="feature-identity-pool"
+  alt="订阅绑定到身份：付费池、免费池、冷却跳过与自动续期"
+/>
+
 ## 捕获登录 token
 
 duck.ai 的登录 token 依赖 DuckDuckGo 登录 cookie，Node 侧无法直接获取，必须由**已登录的浏览器**回传。

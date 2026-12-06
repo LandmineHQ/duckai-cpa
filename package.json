@@ -24,6 +24,7 @@
     "docs:dev": "npm --prefix docs-site run dev",
     "docs:build": "npm --prefix docs-site run build",
     "docs:preview": "npm --prefix docs-site run preview",
+    "docs:svgs": "node scripts/generate-docs-svgs.mjs",
     "recon:pull": "node scripts/pull-duck-web.mjs",
     "recon:diff": "node scripts/compare-duck-web.mjs",
     "smoke": "node scripts/smoke.js",

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360" role="img" aria-labelledby="t d">
+  <title id="t">Identity pool and dual-pool routing</title>
+  <desc id="d">A session binds once: free models route to anonymous identities, paid models to subscribed ones, cooling identities are skipped and subscriptions renew automatically.</desc>
+<defs>
+  <linearGradient id="canvas" x1="0" y1="0" x2="0.35" y2="1">
+    <stop offset="0" stop-color="#14100d"/>
+    <stop offset="1" stop-color="#1a1511"/>
+  </linearGradient>
+  <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+    <stop offset="0" stop-color="#fb923c" stop-opacity="0.22"/>
+    <stop offset="0.55" stop-color="#fb923c" stop-opacity="0.07333333333333333"/>
+    <stop offset="1" stop-color="#fb923c" stop-opacity="0"/>
+  </radialGradient>
+  <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="2" r="1.05" fill="#4a3a2f" fill-opacity="0.26"/>
+  </pattern>
+  <linearGradient id="sendFill" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#fb923c"/>
+    <stop offset="1" stop-color="#f97316"/>
+  </linearGradient>
+  <filter id="softShadow" x="-12%" y="-12%" width="124%" height="130%">
+    <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity="0.55"/>
+  </filter>
+  <marker id="arrowBrand" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="5.4" markerHeight="5.4" orient="auto-start-reverse">
+    <path d="M1.6 1.6L8.4 5l-6.8 3.4" fill="none" stroke="#fb923c" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+  <marker id="arrowMuted" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse">
+    <path d="M1.8 1.8L8.2 5l-6.4 3.2" fill="none" stroke="#4d3c30" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs>
+  <rect width="640" height="360" fill="url(#canvas)"/>
+  <rect width="640" height="360" fill="url(#dots)"/>
+  <text x="32" y="40" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9.5" font-weight="600" letter-spacing="1.1" fill="#948477" text-anchor="start">02 · IDENTITY ROUTING</text>
+  <rect x="429" y="26" width="179" height="20" rx="10" fill="#261f1a" stroke="#3a2d24" stroke-width="1"/><text x="438" y="39.06" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8.5" font-weight="600" fill="#c5b6aa" text-anchor="start">free · paid · ttl · cooldown</text>
+  <rect x="32" y="116" width="120" height="64" rx="14" fill="#1f1915" stroke="#3a2d24" stroke-width="1"/>
+  <text x="46" y="142" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="650" fill="#f6eee7" text-anchor="start">Session</text>
+  <text x="46" y="160" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="9" font-weight="500" fill="#948477" text-anchor="start">abc-42</text>
+  <path d="M152 148H166M166 136V220" fill="none" stroke="#4d3c30" stroke-width="1.3" stroke-linecap="round"/>
+  <path d="M166 136H172" fill="none" stroke="#4d3c30" stroke-width="1.3" marker-end="url(#arrowMuted)"/>
+  <path d="M166 220H172" fill="none" stroke="#4d3c30" stroke-width="1.3" marker-end="url(#arrowMuted)"/>
+  <rect x="178" y="96" width="430" height="68" rx="14" fill="#261f1a" stroke="#3a2d24" stroke-width="1"/>
+  <rect x="178" y="110" width="3" height="40" rx="1.5" fill="#4ade80" opacity="0.75"/>
+  <text x="192" y="115" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8.5" font-weight="700" letter-spacing="0.9" fill="#4ade80" text-anchor="start">FREE POOL · ANONYMOUS</text>
+  <rect x="190" y="124" width="132" height="30" rx="8" fill="#1f1915" stroke="#3a2d24" stroke-width="1"/>
+  <circle cx="203" cy="139" r="3" fill="#4ade80"/>
+  <text x="214" y="143" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="650" fill="#f6eee7" text-anchor="start">ID #1</text>
+  <text x="314" y="143" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8" font-weight="600" fill="#948477" text-anchor="end">RPS 1</text>
+  <rect x="330" y="124" width="132" height="30" rx="8" fill="#1f1915" stroke="#3a2d24" stroke-width="1"/>
+  <circle cx="343" cy="139" r="3" fill="#4ade80"/>
+  <text x="354" y="143" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="650" fill="#f6eee7" text-anchor="start">ID #2</text>
+  <text x="454" y="143" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8" font-weight="600" fill="#948477" text-anchor="end">RPS 1</text>
+  <rect x="470" y="124" width="132" height="30" rx="8" fill="#1f1915" stroke="#5c4319" stroke-width="1" stroke-dasharray="4 3"/>
+  <circle cx="483" cy="139" r="3" fill="#fbbf24"/>
+  <text x="494" y="143" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="650" fill="#f6eee7" text-anchor="start">ID #3</text>
+  <text x="594" y="143" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8" font-weight="600" fill="#fbbf24" text-anchor="end">cooling 12m</text>
+  <rect x="178" y="180" width="430" height="68" rx="14" fill="#261f1a" stroke="#3a2d24" stroke-width="1"/>
+  <rect x="178" y="194" width="3" height="40" rx="1.5" fill="#fb923c" opacity="0.8"/>
+  <text x="192" y="199" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8.5" font-weight="700" letter-spacing="0.9" fill="#fb923c" text-anchor="start">PAID POOL · SUBSCRIPTION</text>
+  <rect x="192" y="208" width="150" height="30" rx="8" fill="#1f1915" stroke="#3a2d24" stroke-width="1"/>
+  <circle cx="205" cy="223" r="3" fill="#4ade80"/>
+  <text x="216" y="227" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="650" fill="#f6eee7" text-anchor="start">ID #4</text>
+  <text x="334" y="227" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8" font-weight="600" fill="#fb923c" text-anchor="end">subscribed</text>
+  <path d="M348 223H360" fill="none" stroke="#4d3c30" stroke-width="1.3" marker-end="url(#arrowMuted)"/>
+  <rect x="366" y="208" width="226" height="34" rx="8" fill="#1f1915" stroke="#3a2d24" stroke-width="1"/>
+  <g transform="translate(378 214) scale(0.63)" fill="none" stroke="#fb923c" stroke-width="2.72" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.5-5.8"/><path d="M20.5 4.2v5.4h-5.4"/></g>
+  <text x="400" y="221" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" font-weight="650" fill="#f6eee7" text-anchor="start">Auto-renew</text>
+  <text x="400" y="234" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8" font-weight="500" fill="#948477" text-anchor="start">refresh token · 5m sweep</text>
+  <circle cx="196" cy="268" r="4" fill="#4ade80"/>
+  <text x="208" y="272" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="8.5" font-weight="500" fill="#948477" text-anchor="start">healthy identity</text>
+  <circle cx="334" cy="268" r="4" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="2 2"/>
+  <text x="346" y="272" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="8.5" font-weight="500" fill="#948477" text-anchor="start">cooling · auto-skip</text>
+  <circle cx="472" cy="268" r="4" fill="#fb923c"/>
+  <text x="484" y="272" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="8.5" font-weight="500" fill="#948477" text-anchor="start">subscription bound</text>
+  <path d="M32 300H608" fill="none" stroke="#3a2d24" stroke-width="1"/>
+  <text x="320" y="322" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace" font-size="8.5" font-weight="500" fill="#948477" text-anchor="middle">per-identity RPS=1 · binding TTL 7d · cooldown 1440m · 429 when all cool</text>
+</svg>

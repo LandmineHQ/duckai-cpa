@@ -11,7 +11,11 @@ http://127.0.0.1:8787/admin/
 - adminToken：只能访问 `/admin/api/*`；
 - API Key：只能访问 `/v1/*`。
 
-![管理后台概览](/assets/admin-overview.jpg)
+<ThemedSvg
+  name="feature-admin-console"
+  alt="管理控制台极简示意：左侧导航，右侧为上游健康、token 用量、会话历史与出口代理"
+  caption="控制台模块示意；实际界面以当前版本为准。"
+/>
 
 ## 页面导航
 

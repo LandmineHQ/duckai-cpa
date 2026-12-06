@@ -327,6 +327,39 @@ body {
   border-radius: 14px;
 }
 
+/* Themed SVG figures (docs-site/.vitepress/theme/components/ThemedSvg.vue).
+   Both palettes are in the DOM; only the matching one is displayed, so the
+   figure follows the VitePress colour mode without any JS or hydration work. */
+.themed-svg-figure {
+  margin: 20px 0 8px;
+}
+
+.themed-svg-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 14px;
+}
+
+.themed-svg-dark {
+  display: none;
+}
+
+.dark .themed-svg-light {
+  display: none;
+}
+
+.dark .themed-svg-dark {
+  display: block;
+}
+
+.themed-svg-caption {
+  margin-top: 8px;
+  color: var(--vp-c-text-3);
+  font-size: 0.8rem;
+  text-align: center;
+}
+
 @media (max-width: 720px) {
   .vp-doc h1 {
     font-size: 1.7rem;
