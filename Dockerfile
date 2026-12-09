@@ -101,6 +101,10 @@ STOPSIGNAL SIGTERM
 # ===========================================================================
 FROM runtime-base AS runtime
 
+# 装配阶段需要 root：/usr/local/bin 归 root，COPY 进来的临时二进制也归 root，
+# 非 root 用户执行 mv 会报 “Operation not permitted”。运行前会切回 duckai。
+USER root
+
 ARG TARGETARCH=amd64
 
 # 两个架构的二进制都放进构建上下文；按 TARGETARCH 选一个，缺失直接失败。
@@ -116,6 +120,8 @@ RUN case "${TARGETARCH}" in \
  && rm -f /tmp/duckai-cpa-amd64 /tmp/duckai-cpa-arm64 \
  && chmod 0755 /usr/local/bin/duckai-cpa \
  && test -s /usr/local/bin/duckai-cpa
+
+USER duckai
 
 ENTRYPOINT ["/usr/local/bin/duckai-cpa"]
 
@@ -135,10 +141,15 @@ ENTRYPOINT ["/usr/local/bin/duckai-cpa"]
 # ===========================================================================
 FROM runtime-base AS runtime-source
 
+# 与 runtime 一致：先以 root 装配二进制，再切回运行用户 duckai。
+USER root
+
 COPY --from=source-build /app/dist/linux-x64-musl/duckai-cpa /usr/local/bin/duckai-cpa
 COPY --from=source-build /app/dist/linux-x64-musl/RUN-README.txt /usr/local/share/duckai-cpa/RUN-README.txt
 
 RUN chmod 0755 /usr/local/bin/duckai-cpa && test -s /usr/local/bin/duckai-cpa
+
+USER duckai
 
 ENTRYPOINT ["/usr/local/bin/duckai-cpa"]
 
