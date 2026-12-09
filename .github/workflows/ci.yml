@@ -1,0 +1,590 @@
+name: ci
+
+# 一次 CI 构建并验证全部可发布制品；发布 workflow 只消费本 workflow 的产物，不重新编译。
+#
+#   typecheck ─┐
+#   test ──────┼─→ binaries（7 平台，原生 runner） ─→ images（amd64+arm64，标准/CJK 两套 OCI）
+#   web-build ─┘
+#
+# - 触发范围：main 推送、所有 PR、手动触发；ci 不处理版本 tag，发布由
+#   publish-binaries / publish-docker-image 在 v* tag 上接管。
+# - Linux musl 变体在 glibc runner 上无法运行，因此只做格式/元数据校验；
+#   其运行验证由 images 阶段的容器冒烟覆盖。
+# - 全部制品保留 90 天，发布 workflow 通过 run-id 取回同一批文件。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_VERSION: ci-${{ github.sha }}
+
+jobs:
+  typecheck:
+    name: Web TypeScript check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+  test:
+    name: Build + offline tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # pdf-lib 的 embedFont 不支持 TTC 字体集合（报 _this.font.createSubset is not
+      # a function），因此下方把 wqy-zenhei.ttc 转成单字体 TTF 后用此变量覆盖
+      # src/openai/context-pdf.js 的候选列表首项。
+      DUCKAI_PDF_FONT: /tmp/wqy-zenhei.ttf
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      # 上下文 PDF / client tools PDF 渲染中文需要 CJK 字体（缺失时按设计返回
+      # 502 summary_pdf_render_failed）。Ubuntu runner 默认不带字体，且系统包只提供
+      # .ttc 字体集合，而 pdf-lib 只能嵌入单个 TTF/OTF；因此安装后立即用
+      # pyftsubset 取出第一个 face 转成 .ttf，路径由 DUCKAI_PDF_FONT 指定。
+      - name: Install CJK fonts
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-zenhei
+          fc-list | grep -i zenhei | head -3
+          if ! command -v pyftsubset >/dev/null; then
+            sudo apt-get install -y --no-install-recommends fonttools \
+              || sudo pip3 install --quiet --break-system-packages fonttools brotli
+          fi
+          pyftsubset /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc \
+            --font-number=0 \
+            --output-file=/tmp/wqy-zenhei.ttf \
+            --unicodes='*' \
+            --layout-features='*'
+          test -s /tmp/wqy-zenhei.ttf
+          ls -l /tmp/wqy-zenhei.ttf
+
+      - name: Build web application
+        run: npm run build:web
+
+      - name: Verify build artifacts
+        run: node scripts/build-check.mjs
+
+      - name: Run full offline test suite
+        run: npm test
+
+      - name: Run CI run resolver tests
+        run: node --test .github/scripts/resolve-ci-run.test.mjs
+
+  web-build:
+    name: Build web console (shared artifact)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      web_dist_sha256: ${{ steps.fingerprint.outputs.sha256 }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Build web console
+        run: npm run build:web
+
+      - name: Verify build artifacts
+        run: node scripts/build-check.mjs
+
+      # 指纹覆盖 web/ 全部文件（路径 + 内容），供二进制与镜像阶段校验“同一套前端”。
+      - name: Fingerprint web bundle
+        id: fingerprint
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f web/index.html
+          SHA256=$(find web -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          {
+            echo "- web/ files: $(find web -type f | wc -l)"
+            echo "- web/ sha256: \`${SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload web bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckai-cpa-web
+          path: web
+          if-no-files-found: error
+          retention-days: 90
+
+  binaries:
+    name: build-${{ matrix.platform }}
+    needs: [web-build, test]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+            target: bun-windows-x64
+            binary: dist/windows-x64/duckai-cpa.exe
+            smoke: true
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: bun-linux-x64
+            binary: dist/linux-x64/duckai-cpa
+            smoke: true
+          - platform: linux-x64-musl
+            os: ubuntu-latest
+            target: bun-linux-x64-musl
+            binary: dist/linux-x64-musl/duckai-cpa
+            smoke: false
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            target: bun-linux-arm64
+            binary: dist/linux-arm64/duckai-cpa
+            smoke: true
+          - platform: linux-arm64-musl
+            os: ubuntu-24.04-arm
+            target: bun-linux-arm64-musl
+            binary: dist/linux-arm64-musl/duckai-cpa
+            smoke: false
+          - platform: darwin-x64
+            os: macos-15-intel
+            target: bun-darwin-x64
+            binary: dist/darwin-x64/duckai-cpa
+            smoke: true
+          - platform: darwin-arm64
+            os: macos-15
+            target: bun-darwin-arm64
+            binary: dist/darwin-arm64/duckai-cpa
+            smoke: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      # 复用 web-build 的同一份产物，避免各平台重复构建前端导致 hash 漂移。
+      - name: Download web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: duckai-cpa-web
+          path: web
+
+      - name: Compile binary (${{ matrix.target }})
+        run: node scripts/build-exe.mjs --skip-web-build --target=${{ matrix.target }}
+
+      - name: Check binary format and size
+        shell: bash
+        run: |
+          set -euo pipefail
+          BINARY="${{ matrix.binary }}"
+          test -s "$BINARY"
+          node -e "
+            const fs = require('node:fs');
+            const b = fs.readFileSync(process.argv[1]);
+            console.log(process.argv[1], b.length + ' bytes', 'magic=' + b.subarray(0, 4).toString('hex'));
+          " "$BINARY"
+
+      - name: Smoke test binary (native platform)
+        if: ${{ matrix.smoke }}
+        shell: bash
+        run: node scripts/verify-exe.mjs --exe "${{ matrix.binary }}" --timeout 90000
+
+      - name: Write build metadata
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+          WEB_DIST_SHA256: ${{ needs.web-build.outputs.web_dist_sha256 }}
+        run: |
+          set -euo pipefail
+          if command -v sha256sum >/dev/null 2>&1; then
+            BINARY_SHA256=$(sha256sum "${{ matrix.binary }}" | cut -d' ' -f1)
+          else
+            BINARY_SHA256=$(shasum -a 256 "${{ matrix.binary }}" | cut -d' ' -f1)
+          fi
+          BINARY_NAME=$(basename "${{ matrix.binary }}")
+          cat > "dist/${{ matrix.platform }}/build-metadata.json" <<EOF
+          {
+            "artifact": "duckai-cpa-${PLATFORM}",
+            "binary": "${BINARY_NAME}",
+            "binary_sha256": "${BINARY_SHA256}",
+            "commit": "${GITHUB_SHA}",
+            "platform": "${PLATFORM}",
+            "run_attempt": "${GITHUB_RUN_ATTEMPT}",
+            "run_id": "${GITHUB_RUN_ID}",
+            "target": "${TARGET}",
+            "version": "${APP_VERSION}",
+            "web_dist_sha256": "${WEB_DIST_SHA256}",
+            "workflow": "${GITHUB_WORKFLOW_REF}"
+          }
+          EOF
+          cat "dist/${{ matrix.platform }}/build-metadata.json"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckai-cpa-${{ matrix.platform }}
+          path: |
+            ${{ matrix.binary }}
+            dist/${{ matrix.platform }}/RUN-README.txt
+            dist/${{ matrix.platform }}/build-metadata.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Build summary
+        shell: bash
+        run: |
+          {
+            echo "### Binary: ${{ matrix.platform }}"
+            echo ""
+            echo "- target: \`${{ matrix.target }}\`"
+            echo "- version: \`${APP_VERSION}\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+            echo "- size: $(du -h "${{ matrix.binary }}" | cut -f1)"
+            echo "- native smoke: ${{ matrix.smoke }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+  images:
+    name: Build images from CI binaries
+    needs: [web-build, test, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      WEB_DIST_SHA256: ${{ needs.web-build.outputs.web_dist_sha256 }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download linux x64 musl binary
+        uses: actions/download-artifact@v4
+        with:
+          name: duckai-cpa-linux-x64-musl
+          path: dist/linux-x64-musl
+
+      - name: Download linux arm64 musl binary
+        uses: actions/download-artifact@v4
+        with:
+          name: duckai-cpa-linux-arm64-musl
+          path: dist/linux-arm64-musl
+
+      - name: Install build tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo jq fonts-wqy-zenhei fonttools
+          docker buildx version
+          skopeo --version | head -1
+
+      # pdf-lib 只能嵌入单字体；Alpine/Debian 只提供 TTC 集合，这里转出单字体 TTF，
+      # 既是 CJK 镜像的构建输入，也先用 verify-pdf-font.mjs 证明它可用。
+      - name: Prepare single-face CJK font
+        shell: bash
+        run: |
+          set -euo pipefail
+          pyftsubset /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc \
+            --font-number=0 \
+            --output-file=/tmp/wqy-zenhei.ttf \
+            --unicodes='*' \
+            --layout-features='*'
+          test -s /tmp/wqy-zenhei.ttf
+          ls -l /tmp/wqy-zenhei.ttf
+
+      - name: Setup Node.js (font check only)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies (font check only)
+        run: npm ci
+
+      - name: Verify the font renders CJK via pdf-lib
+        run: node scripts/verify-pdf-font.mjs --font /tmp/wqy-zenhei.ttf
+
+      - name: Verify binary artifacts and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          for platform in linux-x64-musl linux-arm64-musl; do
+            binary="dist/${platform}/duckai-cpa"
+            metadata="dist/${platform}/build-metadata.json"
+            # download-artifact 不保留可执行位。
+            chmod +x "$binary"
+            test -f "$metadata"
+            EXPECTED_SHA=$(jq -r .binary_sha256 "$metadata")
+            ACTUAL_SHA=$(sha256sum "$binary" | cut -d' ' -f1)
+            test "$EXPECTED_SHA" = "$ACTUAL_SHA"
+            jq -e \
+              --arg commit "${GITHUB_SHA}" \
+              --arg run_id "${GITHUB_RUN_ID}" \
+              --arg web "${WEB_DIST_SHA256}" \
+              --arg platform "${platform}" \
+              '.commit == $commit
+               and .run_id == $run_id
+               and .web_dist_sha256 == $web
+               and .platform == $platform
+               and .version == env.APP_VERSION' "$metadata" >/dev/null
+          done
+          echo "binary metadata verified for both musl targets"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare OCI output directory
+        shell: bash
+        run: mkdir -p dist/docker
+
+      # 标准镜像：Alpine + CA + libstdc++ + musl 二进制，不含 CJK 字体。
+      - name: Build standard multi-arch OCI index
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=dist/docker/duckai-cpa.oci.tar
+          provenance: false
+          build-args: |
+            APP_VERSION=${{ env.APP_VERSION }}
+
+      # CJK 变体：同一二进制 + 单字体 TTF（DUCKAI_PDF_FONT 指向它）。
+      - name: Build CJK multi-arch OCI index
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime-cjk
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=dist/docker/duckai-cpa-cjk.oci.tar
+          provenance: false
+          build-args: |
+            APP_VERSION=${{ env.APP_VERSION }}
+
+      - name: Check OCI index platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_index() {
+            local archive="$1"
+            local label="$2"
+            local arches
+            arches=$(skopeo inspect --raw "oci-archive:${archive}" \
+              | jq -r '(.manifests | length) as $n | (.manifests | map(select(.platform.os == "linux") | .platform.architecture) | sort) as $a | "\($n) \($a | join(" "))"')
+            test "${arches}" = "2 amd64 arm64" || {
+              echo "::error::${label} OCI index platforms are '${arches}', expected '2 amd64 arm64'"
+              exit 1
+            }
+            echo "- ${label}: ${arches}"
+          }
+          {
+            echo "### OCI indexes"
+            echo ""
+            check_index dist/docker/duckai-cpa.oci.tar "standard"
+            check_index dist/docker/duckai-cpa-cjk.oci.tar "cjk"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Container smoke (standard + cjk)
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke() {
+            local image="$1"
+            local name="$2"
+            local has_font="$3"
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            docker run -d --name "$name" -p 8787:8787 "$image"
+            cleanup() { docker logs "$name" || true; docker rm -f "$name" >/dev/null 2>&1 || true; }
+            trap cleanup RETURN
+
+            ok=0
+            for i in $(seq 1 60); do
+              if curl -fsS -m 3 http://127.0.0.1:8787/healthz >/dev/null 2>&1; then ok=1; break; fi
+              sleep 2
+            done
+            test "$ok" = 1
+
+            curl -fsS http://127.0.0.1:8787/healthz | grep -q '"ok":true'
+            curl -fsS http://127.0.0.1:8787/admin/ | grep -q '/admin/assets/'
+
+            # 运行层是最小 Alpine（无 python3/node），必须用宿主机 jq 解析容器内输出。
+            TOKEN=$(docker exec "$name" cat /data/config.json | jq -r '.auth.adminToken')
+            KEY=$(docker exec "$name" cat /data/config.json | jq -r '.auth.apiKeys[0]')
+            curl -fsS "http://127.0.0.1:8787/admin/api/overview?token=$TOKEN" | grep -q '"service"'
+            curl -fsS -H "Authorization: Bearer $KEY" http://127.0.0.1:8787/v1/models | grep -q '"data"'
+
+            if [[ "$has_font" == "true" ]]; then
+              FONT=$(docker exec "$name" printenv DUCKAI_PDF_FONT)
+              test -n "$FONT"
+              docker exec "$name" test -s "$FONT"
+              docker exec "$name" wc -c "$FONT"
+            else
+              if docker exec "$name" printenv DUCKAI_PDF_FONT >/dev/null 2>&1; then
+                echo "::error::standard image must not set DUCKAI_PDF_FONT"
+                exit 1
+              fi
+            fi
+
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            trap - RETURN
+            echo "${name} smoke PASS"
+          }
+
+          skopeo copy --override-os linux --override-arch amd64 \
+            oci-archive:dist/docker/duckai-cpa.oci.tar \
+            docker-daemon:duckai-cpa:ci
+          skopeo copy --override-os linux --override-arch amd64 \
+            oci-archive:dist/docker/duckai-cpa-cjk.oci.tar \
+            docker-daemon:duckai-cpa:ci-cjk
+
+          smoke duckai-cpa:ci duckai-cpa-ci false
+          smoke duckai-cpa:ci-cjk duckai-cpa-ci-cjk true
+
+      - name: Write image metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in standard cjk; do
+            if [[ "$variant" == "standard" ]]; then
+              archive=dist/docker/duckai-cpa.oci.tar
+            else
+              archive=dist/docker/duckai-cpa-cjk.oci.tar
+            fi
+            ARCHIVE_SHA=$(sha256sum "$archive" | cut -d' ' -f1)
+            cat > "dist/docker/build-metadata-${variant}.json" <<EOF
+          {
+            "archive": "${archive}",
+            "archive_sha256": "${ARCHIVE_SHA}",
+            "commit": "${GITHUB_SHA}",
+            "platforms": ["linux/amd64", "linux/arm64"],
+            "run_attempt": "${GITHUB_RUN_ATTEMPT}",
+            "run_id": "${GITHUB_RUN_ID}",
+            "variant": "${variant}",
+            "version": "${APP_VERSION}",
+            "web_dist_sha256": "${WEB_DIST_SHA256}",
+            "workflow": "${GITHUB_WORKFLOW_REF}"
+          }
+          EOF
+            cat "dist/docker/build-metadata-${variant}.json"
+          done
+
+      - name: Upload standard OCI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckai-cpa-image-oci
+          path: |
+            dist/docker/duckai-cpa.oci.tar
+            dist/docker/build-metadata-standard.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload CJK OCI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckai-cpa-image-oci-cjk
+          path: |
+            dist/docker/duckai-cpa-cjk.oci.tar
+            dist/docker/build-metadata-cjk.json
+          if-no-files-found: error
+          retention-days: 90
+
+  summary:
+    name: Build summary
+    needs: [typecheck, test, web-build, binaries, images]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Summarize CI result
+        shell: bash
+        env:
+          TYPECHECK_RESULT: ${{ needs.typecheck.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          WEB_RESULT: ${{ needs.web-build.result }}
+          BINARIES_RESULT: ${{ needs.binaries.result }}
+          IMAGES_RESULT: ${{ needs.images.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## CI build summary"
+            echo ""
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            echo "| Web typecheck | \`${TYPECHECK_RESULT}\` |"
+            echo "| Build + offline tests | \`${TEST_RESULT}\` |"
+            echo "| Web console artifact | \`${WEB_RESULT}\` |"
+            echo "| 7-platform binaries | \`${BINARIES_RESULT}\` |"
+            echo "| Standard + CJK images | \`${IMAGES_RESULT}\` |"
+            echo ""
+            echo "- version: \`${APP_VERSION}\`"
+            echo "- commit: \`${GITHUB_SHA}\`"
+            echo "- run: \`${GITHUB_RUN_ID}\`"
+            echo "- artifacts: \`duckai-cpa-*\`, \`duckai-cpa-web\`, \`duckai-cpa-image-oci\`, \`duckai-cpa-image-oci-cjk\` (90 days)"
+            echo ""
+            echo "> Release and GHCR publication consume these artifacts by this run id; they never rebuild."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for result in "${TYPECHECK_RESULT}" "${TEST_RESULT}" "${WEB_RESULT}" "${BINARIES_RESULT}" "${IMAGES_RESULT}"; do
+            if [[ "${result}" != "success" ]]; then
+              echo "::error::a required CI stage did not succeed"
+              exit 1
+            fi
+          done

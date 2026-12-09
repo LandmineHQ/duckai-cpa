@@ -5,9 +5,10 @@
 #   docker compose logs -f duckai-cpa   # 首次启动打印 adminToken 与默认 API Key
 #   # 浏览器打开 http://127.0.0.1:8787/admin/
 #
-# 镜像由多阶段 Dockerfile 构建：Node 构建 web + 交叉编译 musl 二进制，
-# 运行层只有 alpine + ca-certificates + libstdc++ + 二进制（无 Node.js / node_modules）。
-# 需要中文 PDF 渲染时：INSTALL_CJK_FONTS=true docker compose build
+# 镜像由多阶段 Dockerfile 构建：默认 target=runtime-source，在构建阶段用 Node 构建 web
+# 并交叉编译 musl 二进制；运行层只有 alpine + ca-certificates + libstdc++ + 二进制（无 Node.js / node_modules）。
+# 需要中文 PDF 渲染时：DUCKAI_CPA_DOCKER_TARGET=runtime-cjk-source docker compose build
+# 正式镜像由 ci workflow 构建（target=runtime / runtime-cjk，双架构），发布见 publish-docker-image。
 # ---------------------------------------------------------------------------
 
 services:
@@ -15,9 +16,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # 本地默认从源码编译（source-build → runtime-source）；
+      # 需要中文 PDF 时用 DUCKAI_CPA_DOCKER_TARGET=runtime-cjk-source。
+      target: ${DUCKAI_CPA_DOCKER_TARGET:-runtime-source}
       args:
         APP_VERSION: ${DUCKAI_CPA_VERSION:-0.1.0}
-        INSTALL_CJK_FONTS: ${INSTALL_CJK_FONTS:-false}
     image: duckai-cpa:${DUCKAI_CPA_VERSION:-latest}
     container_name: duckai-cpa
     restart: unless-stopped

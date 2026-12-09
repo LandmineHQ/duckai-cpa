@@ -1,265 +1,285 @@
 name: publish-binaries
 
-# 手动构建并发布「多平台单文件二进制」到 GitHub Release。
-# 在对应架构的 GitHub-hosted runner 上原生构建：
-#   windows-latest / ubuntu-latest / ubuntu-24.04-arm / macos-15-intel / macos-15。
-# 注意：macos-13 / macos-14 已从 GitHub Actions 下线（macOS 14 于 2026-11-02 退役），
-# 不要使用，否则会出现 "configuration 'macos-14-arm64-us-default' is not supported" 之类的错误。
+# 发布 ci workflow 已经构建并冒烟过的多平台二进制；本 workflow 从不重新编译。
+# 绑定规则：只接受 tag 指向的 main 提交上成功的 `ci` push run（run-id 由
+# .github/scripts/resolve-ci-run.mjs 解析一次，不轮询、不替换）。
+# 目标 Release 已存在时直接失败，不做覆盖。
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag/version（如 v0.1.0）"
+        description: "Release tag/version（如 v0.1.0-beta.12）；必须是已存在的 git tag"
+        required: true
+        type: string
+      ci_run_id:
+        description: "必填：该 tag 提交上成功的 ci run id"
         required: true
         type: string
       prerelease:
-        description: "标记为 pre-release（不会进入 /releases/latest）"
-        required: false
-        default: false
-        type: boolean
-      draft:
-        description: "创建为 draft（发布前可人工检查；draft 不进入 /releases/latest）"
+        description: "标记为 pre-release（默认关闭）"
         required: false
         default: false
         type: boolean
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
-  group: publish-binaries-${{ github.ref }}
+  group: publish-binaries-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
-jobs:
-  build:
-    name: build-${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+env:
+  PLATFORMS: >-
+    duckai-cpa-windows-x64
+    duckai-cpa-linux-x64
+    duckai-cpa-linux-x64-musl
+    duckai-cpa-linux-arm64
+    duckai-cpa-linux-arm64-musl
+    duckai-cpa-darwin-x64
+    duckai-cpa-darwin-arm64
 
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows-x64
-            os: windows-latest
-            target: bun-windows-x64
-            dir: windows-x64
-            asset: duckai-cpa-windows-x64.zip
-          - name: linux-x64
-            os: ubuntu-latest
-            target: bun-linux-x64
-            dir: linux-x64
-            asset: duckai-cpa-linux-x64.tar.gz
-          - name: linux-x64-musl
-            os: ubuntu-latest
-            target: bun-linux-x64-musl
-            dir: linux-x64-musl
-            asset: duckai-cpa-linux-x64-musl.tar.gz
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-            target: bun-linux-arm64
-            dir: linux-arm64
-            asset: duckai-cpa-linux-arm64.tar.gz
-          - name: linux-arm64-musl
-            os: ubuntu-24.04-arm
-            target: bun-linux-arm64-musl
-            dir: linux-arm64-musl
-            asset: duckai-cpa-linux-arm64-musl.tar.gz
-          - name: darwin-x64
-            os: macos-15-intel
-            target: bun-darwin-x64
-            dir: darwin-x64
-            asset: duckai-cpa-darwin-x64.tar.gz
-          - name: darwin-arm64
-            os: macos-15
-            target: bun-darwin-arm64
-            dir: darwin-arm64
-            asset: duckai-cpa-darwin-arm64.tar.gz
+jobs:
+  publish:
+    name: Publish release from CI artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            VERSION="${REF_NAME}"
+            # 每个 tag 默认发布正式 Release；连字符（beta/rc）不隐含 prerelease，
+            # 标记 prerelease 是显式的人工选择。
+            PRERELEASE=false
+          else
+            VERSION="${INPUT_VERSION}"
+            PRERELEASE="${INPUT_PRERELEASE}"
+          fi
+          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::invalid version '${VERSION}' (tags start alphanumeric/_, then letters/digits/._-)"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "24"
-          cache: npm
+          node-version: 24
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.4"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build admin console
-        run: npm run build:web
-
-      - name: Compile binary (${{ matrix.target }})
-        run: node scripts/build-exe.mjs --skip-web-build --target=${{ matrix.target }}
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "dist/${{ matrix.dir }}/duckai-cpa.exe", "dist/${{ matrix.dir }}/RUN-README.txt" `
-            -DestinationPath "${{ matrix.asset }}"
-          Get-Item "${{ matrix.asset }}" | Select-Object Name, Length
-
-      - name: Package (Linux / macOS)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          tar -C "dist/${{ matrix.dir }}" -czf "${{ matrix.asset }}" duckai-cpa RUN-README.txt
-          ls -lh "${{ matrix.asset }}"
-
-      - name: Upload package
-        uses: actions/upload-artifact@v4
-        with:
-          name: binary-${{ matrix.name }}
-          path: ${{ matrix.asset }}
-          if-no-files-found: error
-          retention-days: 7
-
-  release:
-    name: Create / update GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download all packages
-        uses: actions/download-artifact@v4
-        with:
-          pattern: binary-*
-          merge-multiple: true
-          path: assets
-
-      - name: Validate inputs
+      - name: Refuse to overwrite an existing release
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          if [[ ! "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "::error::invalid version '$VERSION'"
-            exit 1
-          fi
-          test -n "$(ls -A assets)" || { echo "::error::no assets built"; exit 1; }
+          set -euo pipefail
+          STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}")
+          case "${STATUS}" in
+            404) echo "no release for ${VERSION} yet" ;;
+            200) echo "::error::release ${VERSION} already exists; refusing to overwrite" >&2; exit 1 ;;
+            *) echo "::error::release lookup returned HTTP ${STATUS}" >&2; exit 1 ;;
+          esac
+
+      - name: Resolve the successful ci run for this tag commit
+        id: ci
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          PUSHED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/resolve-ci-run.mjs
+
+      - name: Download CI binary artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for artifact in ${PLATFORMS}; do
+            gh run download "${RUN_ID}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --name "${artifact}" \
+              --dir "dist/${artifact}"
+          done
+          find dist -maxdepth 2 -type f | sort
+
+      # 7 个平台必须来自同一次 ci run、同一个 commit、同一份 web 产物。
+      - name: Verify artifact metadata and checksums
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          WEB_SHA=""
+          for artifact in ${PLATFORMS}; do
+            platform="${artifact#duckai-cpa-}"
+            dir="dist/${artifact}"
+            metadata="${dir}/build-metadata.json"
+            test -f "${metadata}" || { echo "::error::missing ${metadata}"; exit 1; }
+            case "${platform}" in
+              windows-*) binary="${dir}/duckai-cpa.exe" ;;
+              *) binary="${dir}/duckai-cpa" ;;
+            esac
+            test -f "${binary}" || { echo "::error::missing ${binary}"; exit 1; }
+            test -f "${dir}/RUN-README.txt" || { echo "::error::missing RUN-README.txt in ${dir}"; exit 1; }
+
+            EXPECTED_SHA=$(jq -r .binary_sha256 "${metadata}")
+            ACTUAL_SHA=$(sha256sum "${binary}" | cut -d' ' -f1)
+            test "${EXPECTED_SHA}" = "${ACTUAL_SHA}" || {
+              echo "::error::${platform} binary sha256 mismatch"
+              exit 1
+            }
+
+            jq -e \
+              --arg commit "${HEAD_SHA}" \
+              --arg run_id "${RUN_ID}" \
+              --arg platform "${platform}" \
+              '.commit == $commit
+               and .run_id == $run_id
+               and .platform == $platform
+               and (.web_dist_sha256 | test("^[0-9a-f]{64}$"))' "${metadata}" >/dev/null || {
+              echo "::error::${platform} metadata does not match ci run ${RUN_ID} / ${HEAD_SHA}"
+              exit 1
+            }
+
+            THIS_WEB_SHA=$(jq -r .web_dist_sha256 "${metadata}")
+            if [[ -z "${WEB_SHA}" ]]; then
+              WEB_SHA="${THIS_WEB_SHA}"
+            elif [[ "${WEB_SHA}" != "${THIS_WEB_SHA}" ]]; then
+              echo "::error::${platform} was built from a different web bundle (${THIS_WEB_SHA} != ${WEB_SHA})"
+              exit 1
+            fi
+
+            echo "verified ${platform} (${ACTUAL_SHA})"
+          done
+          {
+            echo "- verified platforms: \`${PLATFORMS}\`"
+            echo "- ci run: \`${RUN_ID}\`"
+            echo "- commit: \`${HEAD_SHA}\`"
+            echo "- web bundle sha256: \`${WEB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          (cd dist/duckai-cpa-windows-x64 \
+            && zip -9 "../../assets/duckai-cpa-windows-x64.zip" duckai-cpa.exe RUN-README.txt)
+          for platform in linux-x64 linux-x64-musl linux-arm64 linux-arm64-musl darwin-x64 darwin-arm64; do
+            # download-artifact 不保留可执行位。
+            chmod +x "dist/duckai-cpa-${platform}/duckai-cpa"
+            tar -C "dist/duckai-cpa-${platform}" -czf "assets/duckai-cpa-${platform}.tar.gz" \
+              duckai-cpa RUN-README.txt
+          done
+          test "$(find assets -maxdepth 1 -type f | wc -l)" = "7"
           ls -lh assets
 
-      - name: Generate release body (download table)
+      - name: Generate release body
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
         run: |
           set -euo pipefail
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${VERSION}"
-          cat > release-body.md <<EOF
-          ## Downloads
-
-          Choose the archive for your platform. Each archive contains \`duckai-cpa\` / \`duckai-cpa.exe\` and \`RUN-README.txt\`.
-
-          | Platform | Download |
-          | --- | --- |
-          | Windows x64 | [duckai-cpa-windows-x64.zip](${BASE}/duckai-cpa-windows-x64.zip) |
-          | Linux x64 (glibc: Debian/Ubuntu) | [duckai-cpa-linux-x64.tar.gz](${BASE}/duckai-cpa-linux-x64.tar.gz) |
-          | Linux x64 (musl: Alpine) | [duckai-cpa-linux-x64-musl.tar.gz](${BASE}/duckai-cpa-linux-x64-musl.tar.gz) |
-          | Linux arm64 (glibc) | [duckai-cpa-linux-arm64.tar.gz](${BASE}/duckai-cpa-linux-arm64.tar.gz) |
-          | Linux arm64 (musl: Alpine) | [duckai-cpa-linux-arm64-musl.tar.gz](${BASE}/duckai-cpa-linux-arm64-musl.tar.gz) |
-          | macOS Intel | [duckai-cpa-darwin-x64.tar.gz](${BASE}/duckai-cpa-darwin-x64.tar.gz) |
-          | macOS Apple Silicon | [duckai-cpa-darwin-arm64.tar.gz](${BASE}/duckai-cpa-darwin-arm64.tar.gz) |
-
-          ## Quick start
-
-          - **Windows**: unzip and double-click \`duckai-cpa.exe\` (console window stays open).
-          - **Linux / macOS**: \`tar -xzf <archive>\`, then \`chmod +x duckai-cpa && ./duckai-cpa\`.
-          - First start creates \`data/config.json\` and prints an admin token + default API key once.
-          - Admin console: http://127.0.0.1:8787/admin/ — data directory: next to the binary (\`data/\`).
-          - Binaries are unsigned: Windows SmartScreen / macOS Gatekeeper may warn.
-
-          > Docker is recommended for servers — see the GHCR image in the README.
-          > Details: [docs/BINARY-BUILDS.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/BINARY-BUILDS.md)
-          EOF
+          {
+            echo "## Downloads"
+            echo ""
+            echo "Single-file binaries built and smoke-tested by ci run ${RUN_ID} at commit \`${HEAD_SHA}\`."
+            echo ""
+            echo "| Platform | Download |"
+            echo "| --- | --- |"
+            echo "| Windows x64 | [duckai-cpa-windows-x64.zip](${BASE}/duckai-cpa-windows-x64.zip) |"
+            echo "| Linux x64 (glibc: Debian/Ubuntu) | [duckai-cpa-linux-x64.tar.gz](${BASE}/duckai-cpa-linux-x64.tar.gz) |"
+            echo "| Linux x64 (musl: Alpine) | [duckai-cpa-linux-x64-musl.tar.gz](${BASE}/duckai-cpa-linux-x64-musl.tar.gz) |"
+            echo "| Linux arm64 (glibc) | [duckai-cpa-linux-arm64.tar.gz](${BASE}/duckai-cpa-linux-arm64.tar.gz) |"
+            echo "| Linux arm64 (musl: Alpine) | [duckai-cpa-linux-arm64-musl.tar.gz](${BASE}/duckai-cpa-linux-arm64-musl.tar.gz) |"
+            echo "| macOS Intel | [duckai-cpa-darwin-x64.tar.gz](${BASE}/duckai-cpa-darwin-x64.tar.gz) |"
+            echo "| macOS Apple Silicon | [duckai-cpa-darwin-arm64.tar.gz](${BASE}/duckai-cpa-darwin-arm64.tar.gz) |"
+            echo ""
+            echo "## Quick start"
+            echo ""
+            echo "- **Windows**: unzip and double-click \`duckai-cpa.exe\` (console window stays open)."
+            echo "- **Linux / macOS**: \`tar -xzf <archive>\`, then \`chmod +x duckai-cpa && ./duckai-cpa\`."
+            echo "- First start creates \`data/config.json\` and prints an admin token + default API key once."
+            echo "- Admin console: http://127.0.0.1:8787/admin/ — data directory: next to the binary (\`data/\`)."
+            echo "- Binaries are unsigned: Windows SmartScreen / macOS Gatekeeper may warn."
+            echo ""
+            echo "> Docker is recommended for servers — see the GHCR images in the README."
+            echo "> Details: [docs/BINARY-BUILDS.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/BINARY-BUILDS.md)"
+          } > release-body.md
           cat release-body.md
 
-      - name: Create or update release
+      - name: Re-check release does not exist
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ inputs.version }}
-          PRERELEASE: ${{ inputs.prerelease }}
-          DRAFT: ${{ inputs.draft }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          # -x：把每条命令打印到日志，便于定位发布失败的具体命令
-          set -euxo pipefail
-          trap 'echo "::error::release publish failed"; gh api "repos/${GH_REPO}/releases/tags/${VERSION}" --jq "{url:.html_url,draft:.draft,assets:[.assets[].name]}" 2>/dev/null || true' ERR
+          set -euo pipefail
+          STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}")
+          case "${STATUS}" in
+            404) ;;
+            *) echo "::error::release ${VERSION} appeared during this run (HTTP ${STATUS}); refusing to overwrite" >&2; exit 1 ;;
+          esac
 
-          release_exists=0
-          if gh api "repos/${GH_REPO}/releases/tags/${VERSION}" >/dev/null 2>&1; then
-            release_exists=1
-          else
-            # release-by-tag 对某些 draft 可能返回 404；再从 releases 列表里按 tag_name 找（含 draft）
-            existing_ids=$(gh api "repos/${GH_REPO}/releases?per_page=100" --paginate \
-              --jq ".[] | select(.tag_name == \"${VERSION}\") | .id" 2>/dev/null || true)
-            if [[ -n "$existing_ids" ]]; then
-              release_exists=1
-            fi
-          fi
-
-          if [[ "$release_exists" == "1" ]]; then
-            gh release upload "$VERSION" assets/* --clobber --repo "$GH_REPO"
-            gh release edit "$VERSION" --notes-file release-body.md --repo "$GH_REPO"
-            if [[ "$DRAFT" == "true" ]]; then
-              echo "::warning::release $VERSION already exists; --draft 仅对新建 release 生效，已发布 release 不能回退为 draft"
-            fi
-            echo "Release $VERSION already exists; assets and download table updated."
-          else
-            args=(--repo "$GH_REPO" --title "$VERSION" --notes-file release-body.md)
-            # tag 已存在时用 --verify-tag（不要在已有 tag 上再指定 target）；否则用当前提交创建 tag
-            if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
-              args+=(--verify-tag)
-            else
-              args+=(--target "$GITHUB_SHA")
-            fi
-            if [[ "$PRERELEASE" == "true" ]]; then
-              args+=(--prerelease)
-            fi
-            if [[ "$DRAFT" == "true" ]]; then
-              args+=(--draft)
-            fi
-            if ! gh release create "$VERSION" "${args[@]}" assets/*; then
-              echo "::warning::gh release create failed; retrying as existing release upload"
-              gh release upload "$VERSION" assets/* --clobber --repo "$GH_REPO"
-              gh release edit "$VERSION" --notes-file release-body.md --repo "$GH_REPO"
-            fi
-            echo "Release $VERSION created (draft=${DRAFT})."
-          fi
-
-          gh api "repos/${GH_REPO}/releases/tags/${VERSION}" \
-            --jq '{url: .html_url, tag: .tag_name, draft: .draft, prerelease: .prerelease, assets: [.assets[].name]}' \
-            || echo "::warning::could not read final release state (release was created/updated above)"
+      - name: Create published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          args=(--repo "${GITHUB_REPOSITORY}" --verify-tag --target "${HEAD_SHA}"
+                --title "${VERSION}" --notes-file release-body.md)
+          if [[ "${PRERELEASE}" == "true" ]]; then args+=(--prerelease); fi
+          gh release create "${VERSION}" "${args[@]}" assets/*
 
       - name: Summary
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
-          DRAFT: ${{ inputs.draft }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
         run: |
           {
-            echo "### Binaries published"
+            echo "### Binary release published"
             echo ""
-            echo "- release: \`$VERSION\`"
-            echo "- page: https://github.com/${{ github.repository }}/releases/tag/$VERSION"
-            echo "- draft: \`$DRAFT\` (draft 需在 GitHub 上手动 Publish；publish 后才会出现在 /releases/latest)"
-            echo "- latest download page: https://github.com/${{ github.repository }}/releases/latest"
-            echo "- assets:"
-            echo '```'
-            ls -1 assets
-            echo '```'
+            echo "- version: \`${VERSION}\`"
+            echo "- prerelease: \`${PRERELEASE}\`"
+            echo "- ci run: [${RUN_ID}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID})"
+            echo "- commit: \`${HEAD_SHA}\`"
+            echo "- assets: $(find assets -maxdepth 1 -type f | wc -l) packages"
+            echo "- page: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${VERSION}"
           } >> "$GITHUB_STEP_SUMMARY"

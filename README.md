@@ -149,7 +149,8 @@ Model IDs are resolved dynamically; aliases (e.g. `gpt-6`, `duck`) are accepted.
 
 ### Option A — GHCR image with Docker Compose (recommended)
 
-Image: `ghcr.io/landminehq/duckai-cpa:latest` (minimal Alpine + musl binary, `linux/amd64`).
+Image: `ghcr.io/landminehq/duckai-cpa:latest` (minimal Alpine + musl binary, `linux/amd64` and
+`linux/arm64`).
 Save this as `compose.yml` and run `docker compose up -d`:
 
 ```yaml
@@ -198,14 +199,12 @@ docker logs -f duckai-cpa
   ships a single musl binary instead of Node.js + node_modules.
 - Data: named volume `duckai-cpa-data` mounted at `/data` (contains `config.json`, `duckai.db`, identity/keys —
   keep private). Container runs as UID 10001.
-- Tags: `:latest` and version tags such as `:v0.1.0` (published manually, see [Publishing](#publishing)).
-- CJK rendering in context PDFs is **not** included by default in the image; if you need it, build locally
-  with `INSTALL_CJK_FONTS=true docker compose build` (requires the source repo) — see
-  [docs/BINARY-BUILDS.md](docs/BINARY-BUILDS.md).
+- Tags: `:latest` and version tags such as `:v0.1.0`; CJK variants use `:latest-cjk` and
+  `:<version>-cjk`. Both variants are published from the CI artifacts of the tagged main commit.
+- CJK rendering in context PDFs requires the CJK variant (`:latest-cjk`). To build it locally from
+  source, set `DUCKAI_CPA_DOCKER_TARGET=runtime-cjk-source` before `docker compose up -d --build` —
+  see [docs/BINARY-BUILDS.md](docs/BINARY-BUILDS.md).
 - The repo also ships `docker-compose.ghcr.yml` with the same settings if you cloned the source.
-
-> If `ghcr.io/landminehq/duckai-cpa:latest` is missing or still points to an old Node image, run the
-> manual `Actions → publish-docker-image` workflow first (see [Publishing](#publishing)).
 
 ### Option B — Download a prebuilt single-file binary (latest release)
 
@@ -265,36 +264,28 @@ docker compose up -d
 
 ### Publishing
 
-Both artifacts are published manually from GitHub Actions; nothing is built/pushed automatically.
+Pushing a `v*` tag publishes the binaries and container images built by the successful `ci` run for the
+tagged main-branch commit. Publication only downloads and verifies those CI artifacts; it never rebuilds
+them. The tagged commit must therefore have a completed, successful `ci` push run before the tag is pushed.
 
-**Container image** — `Actions → publish-docker-image` (builds `Dockerfile`, pushes the minimal image):
+**Container images** — `publish-docker-image` publishes both multi-architecture variants:
 
-```text
-version: v0.1.0        # required, Docker tag rules (letters/digits/._-)
-also_latest: false     # also push :latest
-```
+- `ghcr.io/landminehq/duckai-cpa:<version>` and `:<version>-cjk`, each with `linux/amd64` and
+  `linux/arm64` images;
+- tag-triggered publication also updates the rolling `:latest` and `:latest-cjk` tags;
+- existing `<version>` and `<version>-cjk` tags are never overwritten; the workflow fails instead;
+- a manual re-run requires `version`, the matching `ci_run_id`, and an `also_latest` choice.
 
-- always pushes `ghcr.io/landminehq/duckai-cpa:<version>`;
-- `also_latest: true` additionally pushes `:latest` (used by the Quick Start above);
-- image platform: `linux/amd64` (arm64 users can build locally with `bun-linux-arm64-musl`);
-- old Node.js images/release archives are no longer generated.
+**Binaries** — `publish-binaries` attaches seven platform archives to a GitHub Release whose description
+contains a download table:
 
-**Binaries** — `Actions → publish-binaries` (builds every platform natively and attaches the archives to a
-GitHub Release):
+- tag-triggered publication creates a normal, non-draft Release, including for beta/rc tag names;
+- a manual re-run requires `version` and `ci_run_id`, and may explicitly select `prerelease`;
+- an existing Release is never updated or overwritten, and there is no draft option;
+- non-prerelease Releases appear at `/releases/latest`;
+- binaries are unsigned; no separate checksum file is published (GitHub shows asset digests).
 
-```text
-version: v0.1.0        # required; release tag and asset version
-prerelease: false      # true = pre-release (excluded from /releases/latest)
-draft: false           # true = create as draft (review before publishing)
-```
-
-- publishes a GitHub Release whose description contains a **download table** with direct links
-  (`https://github.com/<repo>/releases/download/<tag>/<asset>`) for every platform;
-- non-prerelease, published releases appear at `/releases/latest` used by the download link above;
-- a `draft: true` release is not visible in `/releases/latest` until you publish it on GitHub;
-- `draft` applies to newly created releases; an existing release is updated in place (assets replaced +
-  download table refreshed) and cannot be converted back to a draft;
-- binaries are unsigned; checksums are not published separately (GitHub shows asset digests).
+See [docs/RELEASING.md](docs/RELEASING.md) for the release procedure and verification commands.
 
 ## 🛠️ Client Integrations
 

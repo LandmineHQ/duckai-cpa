@@ -12,6 +12,7 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "build:web": "vite build --config webapp/vite.config.ts --configLoader native",
+    "typecheck": "tsc -p webapp/tsconfig.json --noEmit",
     "build:exe": "node scripts/build-exe.mjs",
     "build:bin": "node scripts/build-exe.mjs",
     "build:linux-x64": "node scripts/build-exe.mjs --target=bun-linux-x64",

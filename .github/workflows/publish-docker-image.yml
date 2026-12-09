@@ -1,94 +1,287 @@
 name: publish-docker-image
 
-# 手动发布「极简镜像」（Dockerfile：Alpine + musl 二进制）到 GHCR。
-# 旧版 Node 镜像 / release 包流水线已下线，本 workflow 是唯一的镜像发布入口。
+# 发布 ci workflow 已经构建、冒烟过的多架构 OCI 镜像；本 workflow 从不构建镜像。
+# 绑定规则：只接受 tag 指向的 main 提交上成功的 `ci` push run（由
+# .github/scripts/resolve-ci-run.mjs 解析一次，不轮询、不替换）。
+# 版本 tag 不可覆盖：<version> 与 <version>-cjk 已存在时直接失败；
+# latest / latest-cjk 是滚动标签，允许覆盖。
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "镜像 tag（如 v0.1.0；同时写入 APP_VERSION）"
+        description: "镜像 tag（如 v0.1.0-beta.12）；必须是已存在的 git tag"
+        required: true
+        type: string
+      ci_run_id:
+        description: "必填：该 tag 提交上成功的 ci run id"
         required: true
         type: string
       also_latest:
-        description: "同时推送 :latest"
+        description: "同时推送 :latest 与 :latest-cjk（滚动覆盖）"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
   contents: read
+  actions: read
   packages: write
 
 concurrency:
-  group: publish-docker-image-${{ github.ref }}
+  group: publish-docker-image-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   publish:
-    name: Build + push minimal image
+    name: Publish GHCR images from CI artifacts
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     steps:
-      - name: Validate version
-        shell: bash
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          if [[ ! "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo "::error::invalid version '$VERSION' (Docker tag rules: letters/digits/._-), e.g. v0.1.0"
-            exit 1
-          fi
-
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Docker metadata
+      - name: Resolve release metadata
         id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/landminehq/duckai-cpa
-          tags: |
-            type=raw,value=${{ inputs.version }}
-            type=raw,value=latest,enable=${{ inputs.also_latest }}
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            APP_VERSION=${{ inputs.version }}
-            INSTALL_CJK_FONTS=false
-
-      - name: Summary
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ALSO_LATEST: ${{ inputs.also_latest }}
         run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            VERSION="${REF_NAME}"
+            ALSO_LATEST=true
+          else
+            VERSION="${INPUT_VERSION}"
+            ALSO_LATEST="${INPUT_ALSO_LATEST}"
+          fi
+          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::invalid version '${VERSION}' (Docker tag rules: letters/digits/._-), e.g. v0.1.0"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "also_latest=${ALSO_LATEST}" >> "$GITHUB_OUTPUT"
+          # GHCR 仓库名只接受小写。
+          echo "image=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install skopeo
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo jq
+          skopeo --version | head -1
+
+      - name: Check GHCR version tags are not already published
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          lookup() {
+            local tag="$1"
+            local token status
+            token=$(curl -fsS --fail-with-body \
+              --user "${GITHUB_ACTOR}:${GHCR_TOKEN}" \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${IMAGE}:pull" \
+              | jq -er .token)
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/${IMAGE}/manifests/${tag}")
+            echo "${status}"
+          }
+          for tag in "${VERSION}" "${VERSION}-cjk"; do
+            STATUS=$(lookup "${tag}")
+            case "${STATUS}" in
+              404) echo "GHCR tag ${tag} is free" ;;
+              200) echo "::error::GHCR tag ${tag} already exists; refusing to overwrite" >&2; exit 1 ;;
+              *) echo "::error::GHCR manifest lookup for ${tag} returned HTTP ${STATUS}; refusing to publish" >&2; exit 1 ;;
+            esac
+          done
+
+      - name: Resolve the successful ci run for this tag commit
+        id: ci
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          PUSHED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/resolve-ci-run.mjs
+
+      - name: Download CI OCI archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/docker-standard dist/docker-cjk
+          gh run download "${RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --name duckai-cpa-image-oci \
+            --dir dist/docker-standard
+          gh run download "${RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --name duckai-cpa-image-oci-cjk \
+            --dir dist/docker-cjk
+          mkdir -p dist/docker
+          mv dist/docker-standard/duckai-cpa.oci.tar dist/docker/duckai-cpa.oci.tar
+          mv dist/docker-cjk/duckai-cpa-cjk.oci.tar dist/docker/duckai-cpa-cjk.oci.tar
+          mv dist/docker-standard/build-metadata-standard.json dist/docker/build-metadata-standard.json
+          mv dist/docker-cjk/build-metadata-cjk.json dist/docker/build-metadata-cjk.json
+          ls -lh dist/docker
+
+      - name: Verify OCI archives match this run and tag
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.ci.outputs.head_sha }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          WEB_SHA=""
+          for variant in standard cjk; do
+            if [[ "${variant}" == "standard" ]]; then
+              archive=dist/docker/duckai-cpa.oci.tar
+            else
+              archive=dist/docker/duckai-cpa-cjk.oci.tar
+            fi
+            metadata="dist/docker/build-metadata-${variant}.json"
+            test -f "${archive}"
+            test -f "${metadata}"
+
+            EXPECTED_SHA=$(jq -r .archive_sha256 "${metadata}")
+            ACTUAL_SHA=$(sha256sum "${archive}" | cut -d' ' -f1)
+            test "${EXPECTED_SHA}" = "${ACTUAL_SHA}" || {
+              echo "::error::${variant} OCI archive sha256 mismatch"
+              exit 1
+            }
+
+            jq -e \
+              --arg commit "${HEAD_SHA}" \
+              --arg run_id "${RUN_ID}" \
+              --arg variant "${variant}" \
+              '.commit == $commit
+               and .run_id == $run_id
+               and .variant == $variant
+               and .platforms == ["linux/amd64", "linux/arm64"]
+               and (.web_dist_sha256 | test("^[0-9a-f]{64}$"))' "${metadata}" >/dev/null || {
+              echo "::error::${variant} metadata does not match ci run ${RUN_ID} / ${HEAD_SHA}"
+              exit 1
+            }
+
+            THIS_WEB_SHA=$(jq -r .web_dist_sha256 "${metadata}")
+            if [[ -z "${WEB_SHA}" ]]; then
+              WEB_SHA="${THIS_WEB_SHA}"
+            elif [[ "${WEB_SHA}" != "${THIS_WEB_SHA}" ]]; then
+              echo "::error::${variant} image was built from a different web bundle"
+              exit 1
+            fi
+
+            ARCHES=$(skopeo inspect --raw "oci-archive:${archive}" \
+              | jq -r '(.manifests | length) as $n | (.manifests | map(select(.platform.os == "linux") | .platform.architecture) | sort) as $a | "\($n) \($a | join(" "))"')
+            test "${ARCHES}" = "2 amd64 arm64" || {
+              echo "::error::${variant} OCI index platforms are '${ARCHES}', expected '2 amd64 arm64'"
+              exit 1
+            }
+            echo "verified ${variant} (${ACTUAL_SHA}); platforms ${ARCHES}"
+          done
+
+      - name: Re-check GHCR version tags before publishing
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          lookup() {
+            local tag="$1"
+            local token status
+            token=$(curl -fsS --fail-with-body \
+              --user "${GITHUB_ACTOR}:${GHCR_TOKEN}" \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${IMAGE}:pull" \
+              | jq -er .token)
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/${IMAGE}/manifests/${tag}")
+            echo "${status}"
+          }
+          for tag in "${VERSION}" "${VERSION}-cjk"; do
+            STATUS=$(lookup "${tag}")
+            test "${STATUS}" = "404" || {
+              echo "::error::GHCR tag ${tag} appeared during this run (HTTP ${STATUS}); refusing to overwrite" >&2
+              exit 1
+            }
+          done
+
+      - name: Push image indexes to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ALSO_LATEST: ${{ steps.meta.outputs.also_latest }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${GHCR_TOKEN}" | skopeo login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          skopeo copy --all "oci-archive:dist/docker/duckai-cpa.oci.tar" \
+            "docker://ghcr.io/${IMAGE}:${VERSION}"
+          skopeo copy --all "oci-archive:dist/docker/duckai-cpa-cjk.oci.tar" \
+            "docker://ghcr.io/${IMAGE}:${VERSION}-cjk"
+          if [[ "${ALSO_LATEST}" == "true" ]]; then
+            skopeo copy --all "oci-archive:dist/docker/duckai-cpa.oci.tar" \
+              "docker://ghcr.io/${IMAGE}:latest"
+            skopeo copy --all "oci-archive:dist/docker/duckai-cpa-cjk.oci.tar" \
+              "docker://ghcr.io/${IMAGE}:latest-cjk"
+          fi
+
+      - name: Verify published indexes
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ALSO_LATEST: ${{ steps.meta.outputs.also_latest }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          check() {
+            local tag="$1"
+            local arches digest
+            arches=$(skopeo inspect --raw "docker://ghcr.io/${IMAGE}:${tag}" \
+              | jq -r '(.manifests | length) as $n | (.manifests | map(select(.platform.os == "linux") | .platform.architecture) | sort) as $a | "\($n) \($a | join(" "))"')
+            test "${arches}" = "2 amd64 arm64" || {
+              echo "::error::ghcr.io/${IMAGE}:${tag} platforms are '${arches}'"
+              exit 1
+            }
+            digest=$(skopeo inspect --raw "docker://ghcr.io/${IMAGE}:${tag}" | sha256sum | cut -d' ' -f1)
+            echo "${tag} ${arches} sha256:${digest}"
+          }
           {
-            echo "### Minimal image published"
+            echo "### GHCR images published"
             echo ""
-            echo "- version: \`$VERSION\`"
-            echo "- tags:"
+            echo "- ci run: [${{ steps.ci.outputs.run_id }}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${{ steps.ci.outputs.run_id }})"
+            echo "- commit: \`${{ steps.ci.outputs.head_sha }}\`"
+            echo ""
             echo '```'
-            echo "$TAGS"
+            check "${VERSION}"
+            check "${VERSION}-cjk"
+            if [[ "${ALSO_LATEST}" == "true" ]]; then
+              check latest
+              check latest-cjk
+            fi
             echo '```'
-            echo "- base: \`alpine:3.20\` + musl single-file binary (no Node.js/node_modules)"
-            echo "- pull: \`docker pull ghcr.io/landminehq/duckai-cpa:$VERSION\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

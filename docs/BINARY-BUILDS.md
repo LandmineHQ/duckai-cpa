@@ -1,8 +1,9 @@
 ﻿# 多平台单文件二进制构建（Windows / Linux / macOS）
 
-> 最后更新：2026-11-06（`platform-binaries` 分支，基于 `windows` 分支）
-> 相关文件：`scripts/build-exe.mjs`、`package.json`（`build:bin`）、`Dockerfile`、
-> `.github/workflows/build-binaries.yml`、`.github/workflows/build-docker-image.yml`。
+> 最后更新：2026-12-09（CI 重构为 `ci.yml` 单次构建 + 发布只消费制品）
+> 相关文件：`scripts/build-exe.mjs`、`scripts/verify-exe.mjs`、`scripts/verify-pdf-font.mjs`、
+> `package.json`（`build:bin` / `typecheck`）、`Dockerfile`、
+> `.github/workflows/ci.yml`、`.github/scripts/resolve-ci-run.mjs`。
 
 ## 1. 分支目的
 
@@ -105,18 +106,26 @@ node scripts/build-exe.mjs --skip-web-build --target=bun-linux-x64
 `package.json` 还提供 `build:bin` 与各平台快捷脚本（`build:linux-x64`、`build:linux-x64-musl`、
 `build:darwin-x64`、`build:darwin-arm64`、`build:linux-arm64`）。
 
-### 3.3 CI 手动构建
+### 3.3 CI 构建与发布
 
-`.github/workflows/build-binaries.yml`（仅 `workflow_dispatch`）用 matrix 在对应架构的
-**GitHub-hosted runner 上原生构建**（不做跨 OS/架构编译）：
+全部制品由 `.github/workflows/ci.yml` 在 main 推送、PR 与手动触发时构建并验证；
+发布 workflow 只消费同一次 CI run 的产物，**从不重新编译**。
+
+| job | runner | 内容 | 运行验证 |
+| --- | --- | --- | --- |
+| `typecheck` | `ubuntu-latest` | `npm run typecheck`（`tsc --noEmit`） | — |
+| `test` | `ubuntu-latest` | 真实 web 构建 + `build-check` + `npm test`（离线） | 含 CJK 字体的 PDF 用例 |
+| `web-build` | `ubuntu-latest` | 构建 `web/` 并输出全量指纹 | 上传共享 artifact |
+| `binaries` | 7 个原生 runner | 7 个 Bun 目标 | glibc/darwin/windows 跑 `verify-exe.mjs`；musl 仅格式校验 |
+| `images` | `ubuntu-latest` | 标准 + CJK 双架构 OCI | `skopeo` 校验索引 + 容器 HTTP 冒烟 |
 
 | job | runner | target | 本机冒烟 |
 | --- | --- | --- | --- |
 | windows-x64 | `windows-latest` | `bun-windows-x64` | `verify-exe.mjs` |
 | linux-x64 | `ubuntu-latest` | `bun-linux-x64` | `verify-exe.mjs` |
-| linux-x64-musl | `ubuntu-latest` | `bun-linux-x64-musl` | 跳过（glibc runner 不能跑 musl） |
+| linux-x64-musl | `ubuntu-latest` | `bun-linux-x64-musl` | 跳过（glibc runner 不能跑 musl；由 images 容器冒烟覆盖） |
 | linux-arm64 | `ubuntu-24.04-arm` | `bun-linux-arm64` | `verify-exe.mjs` |
-| linux-arm64-musl | `ubuntu-24.04-arm` | `bun-linux-arm64-musl` | 跳过（glibc runner 不能跑 musl） |
+| linux-arm64-musl | `ubuntu-24.04-arm` | `bun-linux-arm64-musl` | 跳过（同上） |
 | darwin-x64 | `macos-15-intel` | `bun-darwin-x64` | `verify-exe.mjs` |
 | darwin-arm64 | `macos-15` | `bun-darwin-arm64` | `verify-exe.mjs` |
 
@@ -129,16 +138,24 @@ node scripts/build-exe.mjs --skip-web-build --target=bun-linux-x64
 > Linux arm64=`ubuntu-24.04-arm`。
 > 希望跟随最新 macOS 镜像时可把 `macos-15` 换成 `macos-latest`。
 
-`.github/workflows/build-docker-image.yml`（仅 `workflow_dispatch`）构建 `Dockerfile`、
-启动容器做 HTTP 冒烟（`/healthz`、`/admin/`、`/admin/api/overview`、`/v1/models`）并输出镜像大小。
+镜像在 `images` job 中构建两套 `linux/amd64,linux/arm64` OCI 归档（不推送）：
+`duckai-cpa`（Alpine + CA + libstdc++）与 `duckai-cpa-cjk`（额外带转换后的单字体 TTF，
+由 `DUCKAI_PDF_FONT` 指向）。CJK 字体先用 `scripts/verify-pdf-font.mjs` 在 runner 上验证
+pdf-lib 能嵌入并渲染中文，再进镜像。
 
-发布（均仅手动触发）：
+发布（推送 `v*` tag 自动触发，也可 `workflow_dispatch`）：
 
-- `.github/workflows/publish-binaries.yml`：原生矩阵构建全部平台 → 打包为
-  `duckai-cpa-<platform>.zip|tar.gz` → 创建/更新 GitHub Release（Release 描述自动写入
-  「各系统下载表格」；支持 `draft` 草稿；非 prerelease 且非 draft 才成为 `/releases/latest`，即 README Option B 的下载入口）。
-- `.github/workflows/publish-docker-image.yml`：构建 `Dockerfile` 并推送极简镜像到 GHCR
-  （`:version`，可选 `:latest`；README Option A 的镜像来源）。
+- `.github/workflows/publish-binaries.yml`：下载同一次 CI run 的 7 个二进制 → 校验 metadata
+  与 SHA256 → 打包为 `duckai-cpa-<platform>.zip|tar.gz` → 创建 GitHub Release。
+  Release 已存在时直接失败（不覆盖、不更新）；自动触发一律为正式 Release，
+  只有手动触发可选 `prerelease`。
+- `.github/workflows/publish-docker-image.yml`：下载两套 OCI 归档 → 校验 metadata、SHA256 与
+  索引平台 → `skopeo copy --all` 推送到 GHCR。`<version>` 与 `<version>-cjk` 已存在时直接失败；
+  `latest` / `latest-cjk` 为滚动标签。
+
+两个发布 workflow 都用 `.github/scripts/resolve-ci-run.mjs` 定位产物：只接受 tag 指向的
+main 提交上成功的 `ci` push run，解析一次即结束；提交没有成功 CI 时立即失败，不轮询、
+不重新构建。手动补发必须提供 `ci_run_id`。发布操作与故障排查见 [docs/RELEASING.md](RELEASING.md)。
 
 ## 4. 产物位置
 
@@ -162,8 +179,8 @@ macOS 122.8–131.6 MB；gzip 压缩后约 52–56 MB。
 ### 5.1 直接运行二进制
 
 **下载（推荐）**：到 [GitHub Releases 最新页](https://github.com/LandmineHQ/duckai-cpa/releases/latest)
-下载对应平台压缩包（`duckai-cpa-<platform>.zip|tar.gz`），无需构建。发布由
-`.github/workflows/publish-binaries.yml` 手动完成（见 §3.3）。
+下载对应平台压缩包（`duckai-cpa-<platform>.zip|tar.gz`），无需构建。推送 `v*` tag 后由
+`.github/workflows/publish-binaries.yml` 复用 CI 制品发布（见 §3.3）。
 
 1. 把二进制放到一个**可写目录**（不要放 `C:\Program Files`、只读挂载点）；
 2. 运行：
@@ -193,12 +210,14 @@ docker run -d --name duckai-cpa -p 8787:8787 \
 docker compose -f docker-compose.ghcr.yml up -d
 ```
 
-镜像实现：`Dockerfile` 多阶段构建，运行层只有 Alpine + 单文件 musl 二进制（无 Node.js、无 node_modules）。
-开发者本地构建：
+镜像实现：CI 的 `runtime` / `runtime-cjk` target 只装配已验证的 musl 二进制，运行层只有
+Alpine + ca-certificates + libstdc++ + 二进制（无 Node.js、无 node_modules）。本地
+`docker compose up -d --build` 默认使用 `runtime-source`，从源码编译 Linux x64 musl 二进制；
+直接使用 CI target 时需先准备 `dist/linux-<arch>-musl/` 产物：
 
 ```bash
-docker build -f Dockerfile -t duckai-cpa:binary .
-# 或
+docker build --target runtime-source -f Dockerfile -t duckai-cpa:binary .
+# 或（compose 默认 target 同为 runtime-source）
 docker compose up -d --build
 ```
 
@@ -208,7 +227,7 @@ docker compose up -d --build
 | 运行层依赖 | `ca-certificates`（HTTPS 必备）+ `libstdc++`（Bun musl 运行时依赖） |
 | 镜像体积 | 未压缩 ≈ **150 MB**、gzip 压缩后 ≈ **56 MB**（Bun 运行时占主体） |
 | 数据卷 | `/data`（`DUCKAI_CPA_DATA_DIR=/data`），非 root 用户 `duckai`（UID 10001） |
-| 中文 PDF | 默认不装字体；需要上下文 PDF 中文时加 `--build-arg INSTALL_CJK_FONTS=true`（+16 MB） |
+| 中文 PDF | 标准镜像不含字体；CJK 变体使用 `ghcr.io/landminehq/duckai-cpa:latest-cjk`，本地构建用 `runtime-cjk-source` target |
 | 健康检查 | `wget -q -O /dev/null http://127.0.0.1:8787/healthz` |
 
 > 「最精简」的上限由 Bun 单文件二进制决定（musl 二进制约 136 MB，压缩后 51.6 MB）；
@@ -267,7 +286,7 @@ DUCKAI_CPA_DATA_DIR=/var/lib/duckai-cpa DUCKAI_CPA_PORT=8788 ./duckai-cpa
 - **Bun 内联 `__dirname`**：Bun 会把 CJS 依赖里的 `__dirname` 固化成构建机路径；本分支已修补
   已知的 jsdom / css-tree 读取点（§3.1 第 3 步）。若升级 jsdom/css-tree 后构建/启动报
   “Cannot find … from <构建机路径>”，需要更新构建脚本里的补丁。
-- **Docker 镜像**：未做镜像签名/多架构 manifest（arm64 镜像可基于 `bun-linux-arm64-musl` 自行构建）。
+- **Docker 镜像**：未做镜像签名；标准与 CJK 变体均提供 `linux/amd64`、`linux/arm64` 索引，其他架构未验证。
 
 ## 9. 排障
 
@@ -314,7 +333,7 @@ node scripts/verify-exe.mjs --exe dist/linux-x64/duckai-cpa   # 本平台 HTTP �
 ```
 
 产物无法在本机运行时（musl/arm64/macOS 交叉编译），用 CI 或目标机器验证；
-Docker 镜像用 `build-docker-image.yml` / `docker-compose.yml` 验证。
+Docker 镜像由 `ci.yml` 的 `images` job 验证；本地部署使用 `docker-compose.yml`。
 
 ## 10. 验证清单（构建后自检）
 
@@ -333,10 +352,10 @@ Docker 镜像用 `build-docker-image.yml` / `docker-compose.yml` 验证。
 | `package.json` | `build:bin` + 各平台快捷脚本 |
 | `src/platform.js` | 编译态资源根 / 默认数据目录判定（Windows `~BUN`、POSIX `$bunfs`） |
 | `src/platform/sqlite-bun.js` | Bun 无 `node:sqlite` 时的 `bun:sqlite` 兼容层 |
-| `Dockerfile` / `docker-compose.yml` | Alpine + musl 二进制的极简镜像（本地构建）；`docker-compose.ghcr.yml` 用 GHCR 预构建镜像 |
-| `.github/workflows/build-binaries.yml` | 多平台二进制 CI（Windows/Linux runner + macOS/arm64 交叉编译 + 冒烟/artifact） |
-| `.github/workflows/publish-binaries.yml` | 手动构建并发布二进制到 GitHub Release（`/releases/latest` 下载入口） |
-| `.github/workflows/build-docker-image.yml` | 极简镜像 CI（构建 + 容器 HTTP 冒烟 + 体积） |
-| `.github/workflows/publish-docker-image.yml` | 手动发布极简镜像到 GHCR（唯一镜像发布入口，替代旧 Node 镜像流水线） |
+| `Dockerfile` / `docker-compose.yml` | 多 target 镜像：CI 用 `runtime` / `runtime-cjk` 装配 CI 二进制，本地 compose 用 `runtime-source` / `runtime-cjk-source` |
+| `.github/workflows/ci.yml` | typecheck、离线测试、7 平台二进制、双架构标准/CJK OCI 与统一制品 |
+| `.github/workflows/publish-binaries.yml` | tag 触发或手动补发；复用 CI 制品创建不可覆盖的 GitHub Release |
+| `.github/workflows/publish-docker-image.yml` | tag 触发或手动补发；复用 OCI 发布 GHCR 标准/CJK 双架构镜像 |
+| `docs/RELEASING.md` | CI 制品绑定、发布步骤、手动补发与核验 |
 | `docs/BINARY-VERIFICATION.md` | 二进制端到端验证脚本与记录 |
 | `docs/ACCEPTANCE.md` | 验收记录（§2.56/§2.57） |

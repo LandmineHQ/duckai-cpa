@@ -16,7 +16,7 @@ DuckAI CPA 推荐两种运行方式：
 ```yaml
 services:
   duckai-cpa:
-    image: ghcr.io/landminehq/duckai-cpa:latest
+    # 需要中文上下文 PDF 时改用 ghcr.io/landminehq/duckai-cpa:latest-cjk\n    image: ghcr.io/landminehq/duckai-cpa:latest
     container_name: duckai-cpa
     restart: unless-stopped
     ports:

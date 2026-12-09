@@ -123,7 +123,7 @@ node scripts/verify-exe.mjs --exe dist/windows-x64/duckai-cpa.exe --timeout 3000
 - `dist/darwin-x64/duckai-cpa`、`dist/darwin-arm64/duckai-cpa`、`dist/linux-arm64*/duckai-cpa`
   已在本机构建并通过文件头/`file` 格式校验（Mach-O / ARM aarch64 ELF）；
 - **运行验证 BLOCKED**：本机只有 Windows x64 + WSL x64，无法执行 macOS/arm64 产物；
-  由 `.github/workflows/build-binaries.yml` 的原生 macOS/arm64 runner 冒烟覆盖（CI 未在本机实际运行）。
+  由 `.github/workflows/ci.yml` 的原生 macOS/arm64 runner 冒烟覆盖（CI 未在本机实际运行）。
 
 同一 exe 的其它验收（见 `docs/ACCEPTANCE.md` §2.56/§2.57）：`npm test` 全绿、
 `build-check` 16/16、`page-check` 22/22（对 exe 网关）、`smoke --mock --search` 9/9、

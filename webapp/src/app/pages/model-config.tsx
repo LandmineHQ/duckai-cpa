@@ -653,7 +653,7 @@ export function ModelConfigPage() {
                                     patchDraft(item.id, { [field.key]: value } as Draft);
                                   }}
                                   aria-label={`${item.id}-${field.key}`}
-                                  title={`默认 ${formatNumber((data?.defaults as Record<string, number | undefined>)?.[field.key] ?? '')}`}
+                                  title={`默认 ${formatNumber(data?.defaults?.[field.key])}`}
                                   data-testid={`model-field-${item.id}-${field.key}`}
                                 />
                                 <Button
@@ -669,7 +669,7 @@ export function ModelConfigPage() {
                                   <RotateCcw className="h-3 w-3" />
                                 </Button>
                                 <span className="text-[10px] text-muted-foreground/60">
-                                  默认 {formatNumber((data?.defaults as Record<string, number | undefined>)?.[field.key] ?? '')}
+                                  默认 {formatNumber(data?.defaults?.[field.key])}
                                 </span>
                               </div>
                             );

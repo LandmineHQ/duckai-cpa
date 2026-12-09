@@ -490,12 +490,14 @@ data/                运行时数据（不入库；含敏感文件）
   默认样式表内联 + jsdom 同步 XHR worker 懒解析——Bun 会内联 CJS `__dirname` 为构建机路径），
   产物 `dist/<target>/duckai-cpa[.exe]`，并写 `RUN-README.txt`。Bun `--trim` 实测体积收益可忽略（约 0.5 KB）。
 - **极简镜像**：`Dockerfile` / `docker-compose.yml`：Alpine 3.20 + ca-certificates + libstdc++
-  + musl 二进制，无 Node.js/node_modules；未压缩约 150 MB、压缩后约 56 MB；中文 PDF 需
-  `--build-arg INSTALL_CJK_FONTS=true`（+16MB）。
+  + musl 二进制，无 Node.js/node_modules；未压缩约 150 MB、压缩后约 56 MB。本地 compose 默认
+  `runtime-source`，中文 PDF 使用 `runtime-cjk-source` 或 GHCR 的 `latest-cjk`。
 - **验证**：`node scripts/verify-exe.mjs --exe dist/<target>/duckai-cpa`（离线 HTTP 断言 + 重启持久化，
   verify-exe 需在对应架构的原生 runner 运行；CI 使用正确的 runner 标签（macOS 15: macos-15/macos-15-intel；Linux arm64: ubuntu-24.04-arm；macOS 14 已退役））；
   `docs/ACCEPTANCE.md` §2.56/§2.57；文档 `docs/BINARY-BUILDS.md`、`docs/BINARY-VERIFICATION.md`；
-  CI `build-binaries` / `publish-binaries` / `build-docker-image` / `publish-docker-image` 仅手动触发；旧 Node 镜像与 release 包流水线已删除。README Quick Start 面向「运行预构建产物」：A = GHCR 镜像 + compose/docker run，B = 最新 GitHub Release 下载二进制。
+  CI 由 `ci.yml` 统一执行 typecheck、离线测试、7 平台构建和双架构标准/CJK OCI 验证；
+  `publish-binaries` / `publish-docker-image` 在 `v*` tag 上复用 CI 制品，手动补发必须指定 `ci_run_id`，
+  不覆盖既有 Release 或版本镜像。README Quick Start 面向「运行预构建产物」：A = GHCR 镜像 + compose/docker run，B = 最新 GitHub Release 下载二进制。
 - **未支持**：Windows 图标、代码签名、macOS 公证、arm64 macOS CI 本地验证（BLOCKED，靠 CI）、
   Linux 交叉编译在构建机上的运行验证。Bun 的 fastify 适配器在二进制中可用
   （stderr 有一条 Fastify `disableRequestLogging` 弃用警告，不影响功能）。
@@ -612,4 +614,5 @@ data/                运行时数据（不入库；含敏感文件）
 | `docs/INCIDENT-2026-11-01-device-deletes.md` | 设备误删事故复盘与恢复 |
 | `docs/X-VQD-HASH-1-DEEP-ANALYSIS.md` | x-vqd-hash-1 源码级深度分析、随机 suite、偶发 418 根因与 v2.62/v2.63 修复与验证 |
 | `docs/ACCEPTANCE.md` / `QA.md` | 版本验收记录 / 测试矩阵与限界 |
+| `docs/RELEASING.md` | 发布模型：CI 制品绑定、tag 规则、手动补发与核验 |
 | `ARCHITECTURE.md` / `README.md` | 总体架构与上手说明 |

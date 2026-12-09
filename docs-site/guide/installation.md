@@ -19,7 +19,7 @@ ghcr.io/landminehq/duckai-cpa:latest
 ```
 
 - 基础镜像：Alpine 3.20 + musl 单文件二进制；
-- 默认平台：`linux/amd64`；
+- 默认平台：`linux/amd64`、`linux/arm64`；
 - 容器用户：**UID/GID 10001:10001**；
 - 默认数据目录：`/data`；
 - 推荐使用 **named volume**（`duckai-cpa-data:/data`），不要用 root 拥有的 bind mount。
@@ -60,13 +60,19 @@ sudo chown -R 10001:10001 data
 
 ### 中文 PDF
 
-上下文 PDF 默认不包含 CJK 字体。需要中文 PDF 时，从源码构建镜像：
+标准镜像不包含 CJK 字体；需要中文上下文 PDF 时使用 CJK 变体：
 
-```bash
-INSTALL_CJK_FONTS=true docker compose build
+```text
+ghcr.io/landminehq/duckai-cpa:latest-cjk
 ```
 
-会增加约 16 MB。详见仓库 `docs/BINARY-BUILDS.md`。
+从源码本地构建时改用：
+
+```bash
+DUCKAI_CPA_DOCKER_TARGET=runtime-cjk-source docker compose up -d --build
+```
+
+标准与 CJK 变体均支持 `linux/amd64`、`linux/arm64`。详见仓库 `docs/BINARY-BUILDS.md`。
 
 ## 单文件二进制
 
@@ -126,9 +132,9 @@ node scripts/verify-exe.mjs --exe dist/<target>/duckai-cpa
 
 ## 发布
 
-镜像与二进制都通过 GitHub Actions **手动发布**，不会在 push 时自动推送：
+推送 `v*` tag 后，两个发布 workflow 自动复用该 main 提交上成功的 `ci` 制品：
 
-- `publish-docker-image`：构建并推送 GHCR；
-- `publish-binaries`：构建多平台二进制并发布 GitHub Release。
+- `publish-binaries`：发布 7 个平台的 GitHub Release 附件；
+- `publish-docker-image`：发布标准与 CJK 两套双架构 GHCR 镜像，并更新 `latest`、`latest-cjk`。
 
-具体版本/标签规则见仓库 README 的 Publishing 章节。
+发布前必须等待目标 main 提交的 CI 全部成功。已有 Release 或版本镜像不可覆盖；手动补发必须填写对应的 `ci_run_id`。具体规则见仓库 `docs/RELEASING.md`。

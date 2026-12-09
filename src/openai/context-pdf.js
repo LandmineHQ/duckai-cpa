@@ -27,7 +27,7 @@ const CJK_FONT_CANDIDATES = [
   process.env.DUCKAI_PDF_FONT,
   'C:/Windows/Fonts/simhei.ttf',
   'C:/Windows/Fonts/msyh.ttc',
-  // Alpine：apk add font-wqy-zenhei（Dockerfile.binary 的 INSTALL_CJK_FONTS=true 会安装）
+  // Alpine：apk add font-wqy-zenhei（runtime-cjk 镜像另放单字体 TTF 并以 DUCKAI_PDF_FONT 指向）
   '/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc',
   '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
   '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',

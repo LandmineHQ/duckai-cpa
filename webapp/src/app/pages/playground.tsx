@@ -30,6 +30,7 @@ import type {
   CompactSessionResponse,
   ConfigResponse,
   ModelInfo,
+  SearchSource,
   SessionDetail,
   SessionMessage,
   SessionSummary,
@@ -110,7 +111,7 @@ function readPersistedSession(): string | null {
 }
 
 function mergeSources(previous: SessionMessage['sources'], incoming: SessionMessage['sources']) {
-  const byUrl = new Map<string, { title?: string; url: string; snippet?: string }>();
+  const byUrl = new Map<string, SearchSource>();
   for (const source of previous ?? []) {
     if (source?.url) byUrl.set(source.url, source);
   }

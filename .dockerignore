@@ -1,5 +1,6 @@
 ﻿# Docker 构建上下文忽略清单
-# 镜像只需要：package*.json、src/、web/（预构建产物）、config/config.example.json
+# 镜像只需要：package*.json、src/、webapp/（source-build 用）、config/、scripts/build-exe.mjs；
+# CI 的 runtime target 另需 dist/linux-*-musl/ 下已构建的二进制。
 
 # ---------- 运行时数据与密钥（必须排除，避免把 token/日志打进镜像） ----------
 data/
@@ -8,13 +9,16 @@ data/
 .env.*
 
 # ---------- 本地依赖与缓存 ----------
-node_modules/
 .npm-cache/
 .pnpm-store/
 *.tsbuildinfo
 
-# ---------- 构建产物 / 源码分发（二进制镜像在容器内自行构建） ----------
-dist/
+# node_modules 一律不进上下文（source-build 阶段自己 npm ci；runtime 阶段不需要）。
+node_modules/
+
+# ---------- 构建产物 / 源码分发 ----------
+# dist/ 必须保留：CI 用 target=runtime 直接消费 ci workflow 验证过的 musl 二进制；
+# 本地 compose 走 target=runtime-source，不会读取 dist/。
 data/tmp*/
 coverage/
 

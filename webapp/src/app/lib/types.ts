@@ -89,6 +89,11 @@ export interface UpstreamLogItem {
   /** v2.24：该请求的 token 估算。 */
   tokens?: { prompt: number; completion: number; total: number; estimated?: boolean };
   id?: string;
+  /** 会话/请求维度字段（v2.48 起由网关写入日志，供日志页筛选与展示）。 */
+  sessionKey?: string | null;
+  requestId?: string | null;
+  identityId?: string | null;
+  identityLabel?: string | null;
   ts: number;
   source?: string;
   endpoint: string;
@@ -174,6 +179,19 @@ export interface PromptsConfig {
   defaultSystemPrompt?: string;
   mode?: 'inline' | 'system';
   defaults?: Record<string, string>;
+  /** 提示词来源：duck.ai 内置预设 / 自定义 / 不使用（与 src/config.js 的 prompts.source 对齐）。 */
+  source?: 'duckai' | 'custom' | 'none';
+  /** duck.ai 内置提示词参数；未启用时为 null。 */
+  duckai?: {
+    tone?: string;
+    length?: string;
+    assistantRole?: string;
+    userRole?: string;
+    shouldSeekClarity?: boolean;
+    userName?: string;
+    assistantName?: string;
+    additionalInstructions?: string;
+  } | null;
 }
 
 export interface LoggingConfig {
@@ -184,6 +202,10 @@ export interface LoggingConfig {
 export interface ToolsConfig {
   webSearch?: boolean;
   imageGeneration?: boolean;
+  /** v2.36：是否允许上游使用「大致位置」。 */
+  location?: boolean;
+  /** v2.44：OpenAI tools[].function 的客户端工具桥开关。 */
+  clientFunctionCalling?: { enabled?: boolean };
 }
 
 export interface Config {
@@ -210,7 +232,8 @@ export interface UpdateConfigResponse {
 }
 
 export interface SearchSource {
-  title?: string;
+  /** 上游搜索结果的标题可能缺省或为 null（历史记录里会原样保留）。 */
+  title?: string | null;
   url: string;
   snippet?: string;
 }
@@ -222,7 +245,8 @@ export interface ImageAttachment {
   mimeType?: string;
   width?: number;
   height?: number;
-  model?: string;
+  /** 生成该图片的模型；历史记录里可能为 null。 */
+  model?: string | null;
 }
 
 export interface ImageStylePreset {

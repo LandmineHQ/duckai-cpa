@@ -7,7 +7,7 @@
 #   docker run -d --name duckai-cpa -p 8787:8787 \
 #     -v duckai-cpa-data:/data ghcr.io/landminehq/duckai-cpa:latest
 #
-# 镜像由 .github/workflows/publish-docker-image.yml 手动发布（Dockerfile 极简镜像）。
+# 镜像由 publish-docker-image 在 v* tag 上复用 CI 制品发布（标准与 CJK 双架构）。
 # 旧版 Node 镜像与 release 包流水线已下线；本 compose 仅使用新的二进制镜像。
 # ---------------------------------------------------------------------------
 
