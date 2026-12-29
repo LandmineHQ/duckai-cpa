@@ -3,13 +3,15 @@ name: ci
 # 一次 CI 构建并验证全部可发布制品；发布 workflow 只消费本 workflow 的产物，不重新编译。
 #
 #   typecheck ─┐
-#   test ──────┼─→ binaries（7 平台，原生 runner） ─→ images（amd64+arm64，标准/CJK 两套 OCI）
+#   test ──────┼─→ binaries（7 平台，含 darwin-arm64 在 ubuntu-latest 交叉编译） ─→ images（amd64+arm64，标准/CJK 两套 OCI）
 #   web-build ─┘
 #
 # - 触发范围：main 推送、所有 PR、手动触发；ci 不处理版本 tag，发布由
 #   publish-binaries / publish-docker-image 在 v* tag 上接管。
 # - Linux musl 变体在 glibc runner 上无法运行，因此只做格式/元数据校验；
 #   其运行验证由 images 阶段的容器冒烟覆盖。
+# - darwin-arm64 通过 Bun 在 ubuntu-latest 交叉编译并校验格式/元数据，规避 GitHub 托管
+#   macos-15 arm64 runner 容量不足导致的 15 分钟排队取消。
 # - 全部制品保留 90 天，发布 workflow 通过 run-id 取回同一批文件。
 
 on:
@@ -196,10 +198,10 @@ jobs:
             binary: dist/darwin-x64/duckai-cpa
             smoke: true
           - platform: darwin-arm64
-            os: macos-15
+            os: ubuntu-latest
             target: bun-darwin-arm64
             binary: dist/darwin-arm64/duckai-cpa
-            smoke: true
+            smoke: false
 
     steps:
       - name: Checkout
