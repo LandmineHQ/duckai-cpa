@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { KeyRound, Terminal } from 'lucide-react';
 import { gatewayOrigin } from '@/app/lib/format';
+import { useOverview } from '@/app/lib/overview-context';
 import { PageHeader } from '@/app/components/page-header';
 import { CopyButton } from '@/app/components/copy-button';
 import { Badge } from '@/components/ui/badge';
@@ -18,7 +19,7 @@ const TAB_LABELS: Record<ExampleTab, string> = {
   responses: 'Responses API'
 };
 
-function buildExample(tab: ExampleTab, origin: string): string {
+function buildExample(tab: ExampleTab, origin: string, modelId = '<MODEL_ID>'): string {
   const base = `${origin}/v1`;
   if (tab === 'curl') {
     return [
@@ -33,19 +34,19 @@ function buildExample(tab: ExampleTab, origin: string): string {
       `curl ${base}/chat/completions \\`,
       '  -H "Content-Type: application/json" \\',
       `  -H "Authorization: Bearer ${API_KEY_PLACEHOLDER}" \\`,
-      `  -d '{"model":"gpt-6-luna","messages":[{"role":"user","content":"你好，用三句话介绍你自己"}]}'`,
+      `  -d '{"model":"${modelId}","messages":[{"role":"user","content":"你好，用三句话介绍你自己"}]}'`,
       '',
       '# 3) 流式对话 + 联网搜索',
       `curl -N ${base}/chat/completions \\`,
       '  -H "Content-Type: application/json" \\',
       `  -H "Authorization: Bearer ${API_KEY_PLACEHOLDER}" \\`,
-      `  -d '{"model":"gpt-6-luna","stream":true,"web_search":true,"messages":[{"role":"user","content":"今天有什么科技新闻？"}]}'`,
+      `  -d '{"model":"${modelId}","stream":true,"web_search":true,"messages":[{"role":"user","content":"今天有什么科技新闻？"}]}'`,
       '',
       '# 4) 图片生成（返回 b64_json）',
       `curl ${base}/images/generations \\`,
       '  -H "Content-Type: application/json" \\',
       `  -H "Authorization: Bearer ${API_KEY_PLACEHOLDER}" \\`,
-      `  -d '{"model":"gpt-6-luna","prompt":"一只戴墨镜的橘猫，扁平插画风"}'`
+      `  -d '{"model":"${modelId}","prompt":"一只戴墨镜的橘猫，扁平插画风"}'`
     ].join('\n');
   }
   if (tab === 'python') {
@@ -62,14 +63,14 @@ function buildExample(tab: ExampleTab, origin: string): string {
       '',
       '# 非流式对话（v2 强制 API Key）',
       'resp = client.chat.completions.create(',
-      '    model="gpt-6-luna",',
+      `    model="${modelId}",`,
       '    messages=[{"role": "user", "content": "用三句话解释什么是 MCP"}],',
       ')',
       'print(resp.choices[0].message.content)',
       '',
       '# 流式对话 + 联网搜索（来源在 annotations 的 url_citation）',
       'stream = client.chat.completions.create(',
-      '    model="gpt-6-luna",',
+      `    model="${modelId}",`,
       '    messages=[{"role": "user", "content": "今天有什么科技新闻？"}],',
       '    stream=True,',
       '    extra_body={"web_search": True},',
@@ -81,7 +82,7 @@ function buildExample(tab: ExampleTab, origin: string): string {
       '',
       '# 图片生成（b64_json）',
       'image = client.images.generate(',
-      '    model="gpt-6-luna",',
+      `    model="${modelId}",`,
       '    prompt="一只戴墨镜的橘猫，扁平插画风",',
       '    response_format="b64_json",',
       ')',
@@ -100,14 +101,14 @@ function buildExample(tab: ExampleTab, origin: string): string {
       '',
       '// 非流式对话（v2 强制 API Key）',
       'const completion = await client.chat.completions.create({',
-      '  model: "gpt-6-luna",',
+      `  model: "${modelId}",`,
       '  messages: [{ role: "user", content: "用三句话解释什么是 MCP" }]',
       '});',
       'console.log(completion.choices[0].message.content);',
       '',
       '// 流式 + 联网搜索',
       'const stream = await client.chat.completions.create({',
-      '  model: "gpt-6-luna",',
+      `  model: "${modelId}",`,
       '  messages: [{ role: "user", content: "今天有什么科技新闻？" }],',
       '  stream: true,',
       '  web_search: true',
@@ -119,7 +120,7 @@ function buildExample(tab: ExampleTab, origin: string): string {
       '',
       '// 图片生成',
       'const image = await client.images.generate({',
-      '  model: "gpt-6-luna",',
+      `  model: "${modelId}",`,
       '  prompt: "一只戴墨镜的橘猫，扁平插画风",',
       '  response_format: "b64_json"',
       '});',
@@ -136,7 +137,7 @@ function buildExample(tab: ExampleTab, origin: string): string {
     ')',
     '',
     'resp = client.responses.create(',
-    '    model="gpt-6-luna",',
+    `    model="${modelId}",`,
     '    instructions="你是一个严谨的中文技术助手。",',
     '    input="今天有什么科技新闻？",',
     '    tools=[{"type": "web_search"}],',
@@ -147,7 +148,7 @@ function buildExample(tab: ExampleTab, origin: string): string {
     '',
     '# 流式事件：response.created → response.output_text.delta → response.completed',
     'with client.responses.stream(',
-    '    model="gpt-6-luna",',
+    `    model="${modelId}",`,
     '    input="用三句话解释什么是 MCP",',
     ') as stream:',
     '    for event in stream:',
@@ -159,7 +160,10 @@ function buildExample(tab: ExampleTab, origin: string): string {
 export function ExamplesPage() {
   const [tab, setTab] = useState<ExampleTab>('curl');
   const origin = gatewayOrigin();
-  const code = useMemo(() => buildExample(tab, origin), [tab, origin]);
+  const { data: overview } = useOverview();
+  const defaultModel =
+    overview?.models?.find((m) => m.default)?.id || overview?.models?.[0]?.id || '<MODEL_ID>';
+  const code = useMemo(() => buildExample(tab, origin, defaultModel), [tab, origin, defaultModel]);
 
   return (
     <div>

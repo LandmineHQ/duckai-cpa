@@ -194,12 +194,12 @@ test('search: 结果映射 title/url/site_name/date/summary/snippet，去重并�
 test('search: 上游真实收到的 prompt 要求联网检索，且 model 透传', async () => {
   const duck = new MockDuckClient();
   duck.chatBehavior = searchBehavior();
-  await withServer({ duck, config: makeConfig({ webTools: { searchModel: 'claude-haiku-4-5' } }) }, async ({ baseUrl }) => {
+  await withServer({ duck, config: makeConfig({ webTools: { searchModel: 'claude-haiku-5-5' } }) }, async ({ baseUrl }) => {
     const res = await v1Request(baseUrl, '/v1/tools/search', { method: 'POST', body: { query: 'vue 3.5 发布说明' } });
     assert.equal(res.status, 200);
     assert.equal(duck.calls.chat.length, 1);
     const call = duck.calls.chat[0].params;
-    assert.equal(call.model, 'claude-haiku-4-5');
+    assert.equal(call.model, 'claude-haiku-5-5');
     assert.equal(call.webSearch, true);
     assert.equal(call.reasoningEffort, 'none');
     const prompt = call.messages[0].content;
@@ -263,7 +263,7 @@ test('search: 模型不支持 web_search → 400 model_not_supported 并列出�
       const listed = res.json.error.message.split('可用于搜索的模型：')[1].split(', ');
       assert.ok(listed.includes('gpt-6-luna'));
       assert.ok(!listed.includes('mistral-small-2603'), '不支持搜索的模型不应出现在可用清单');
-      assert.ok(!listed.includes('gpt-5.6-terra'), '付费且未开启的模型不应出现');
+      assert.ok(!listed.includes('gpt-6.1-terra'), '付费且未开启的模型不应出现');
       assert.equal(duck.calls.chat.length, 0);
     }
   );
@@ -747,10 +747,13 @@ test('url-policy: 6to4 / NAT64 内嵌私网被拦，公网不误拦，文档段�
 test('runDuckSearch: 上游调用前先选身份（否则绕过 IdentityPool 的 per-identity rps=1）', async () => {
   const events = [];
   const identityCalls = [];
+  const modelCatalog = new MockDuckClient().modelCatalog;
   const config = makeConfig({ webTools: { searchModel: null, contentConcurrency: 1 } });
   const ctx = {
     config,
+    modelCatalog,
     duck: {
+      modelCatalog,
       async chat() {
         return { content: '', sources: [], citations: [] };
       }
@@ -776,10 +779,13 @@ test('runDuckSearch: 上游调用前先选身份（否则绕过 IdentityPool 的
 });
 
 test('runDuckSearch: 没有 selectIdentity 的上下文仍可用（不强行要求）', async () => {
+  const modelCatalog = new MockDuckClient().modelCatalog;
   const config = makeConfig({ webTools: { searchModel: null, contentConcurrency: 1 } });
   const ctx = {
     config,
+    modelCatalog,
     duck: {
+      modelCatalog,
       async chat() {
         return { content: '', sources: [], citations: [] };
       }
@@ -899,15 +905,17 @@ test('runDuckSearch: paidModel 与 chat.js 同口径（付费模型 + allowPaidM
       duck: { allowPaidModels: entry.allowPaidModels },
       webTools: { searchModel: entry.searchModel, contentConcurrency: 1 }
     });
+    const modelCatalog = new MockDuckClient().modelCatalog;
     // 先确认模型解析结果本身，避免把「解析失败」误判成「paidModel 传错」
-    const resolved = resolveSearchModelDetails(config);
+    const resolved = resolveSearchModelDetails(config, { modelCatalog });
     assert.equal(resolved.id, entry.expectedId);
     assert.equal(resolved.paid, entry.expectedPaid);
 
     const identityCalls = [];
     const ctx = {
       config,
-      duck: { async chat() { return { content: '', sources: [], citations: [] }; } },
+      modelCatalog,
+      duck: { modelCatalog, async chat() { return { content: '', sources: [], citations: [] }; } },
       signal: undefined,
       async selectIdentity(options) {
         identityCalls.push(options);

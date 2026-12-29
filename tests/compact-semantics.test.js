@@ -7,7 +7,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  COMPACTION_MODELS,
   FALLBACK_MIN_NEW_PAIRS,
   isCompactionSupported,
   getActivationTargetPairCount,
@@ -15,6 +14,7 @@ import {
   shouldCompact,
   parseCompactMarkers
 } from '../src/duck/compact.js';
+import { createModelCatalogStore } from '../src/duck/models.js';
 
 function pairs(count) {
   const messages = [];
@@ -25,18 +25,22 @@ function pairs(count) {
   return messages;
 }
 
-test('isCompactionSupported：白名单模型 true、gpt-6-luna false、未知 false、internal-only 需 internalTier', () => {
-  assert.ok(COMPACTION_MODELS.includes('gpt-5.4-mini'));
-  assert.ok(COMPACTION_MODELS.includes('claude-sonnet-4-6'));
+test('isCompactionSupported（v2.72 动态自学习）：默认乐观支持，显式不支持或运行时遇到 404 拉黑后返回 false', () => {
   assert.equal(isCompactionSupported('gpt-5.4-mini'), true);
   assert.equal(isCompactionSupported('claude-sonnet-4-6'), true);
-  assert.equal(isCompactionSupported('gpt-6-luna'), false);
-  assert.equal(isCompactionSupported('mistral-small-2603'), false);
+  assert.equal(isCompactionSupported('gpt-6-luna'), true);
+  assert.equal(isCompactionSupported('mistral-small-2603'), true);
   assert.equal(isCompactionSupported(''), false);
-  // internal-only 模型默认 false，internalTier=true 时 true
-  assert.equal(isCompactionSupported('claude-haiku-5-5'), false);
-  assert.equal(isCompactionSupported('claude-haiku-5-5', { internalTier: true }), true);
-  assert.equal(isCompactionSupported('claude-haiku-5-5', true), true);
+
+  // 模型元数据显式声明 compactionSupported=false 时返回 false
+  assert.equal(isCompactionSupported('custom-model', { modelEntry: { id: 'custom-model', compactionSupported: false } }), false);
+
+  // 运行时自学习：原生 /summarize 遇到 404 / ERR_MODEL_UNAVAILABLE 后在 catalog 中标记不支持
+  const catalog = createModelCatalogStore();
+  assert.equal(isCompactionSupported('gpt-6-luna', { modelCatalog: catalog }), true);
+  catalog.markNativeSummarizeUnsupported('gpt-6-luna', 'ERR_MODEL_UNAVAILABLE');
+  assert.equal(isCompactionSupported('gpt-6-luna', { modelCatalog: catalog }), false);
+  assert.equal(isCompactionSupported('gpt-5.4-mini', { modelCatalog: catalog }), true, '仅拉黑失败的模型，其它模型不受影响');
 });
 
 test('getActivationTargetPairCount：数字/对象（capabilities/modelConfig）读取，非法 null', () => {
@@ -78,10 +82,11 @@ test('shouldCompact（无 activation 的 fallback）：activePairs>=4 且新增 
   assert.equal(shouldCompact({ ...base, pairCount: 8, coveredPairCount: 5 }), false, '新增 3');
 });
 
-test('shouldCompact：不支持压缩的模型（gpt-6-luna）恒 false；不支持模型也不因 chars 触发', () => {
-  assert.equal(shouldCompact({ model: 'gpt-6-luna', pairCount: 20, coveredPairCount: 0 }), false);
-  assert.equal(shouldCompact({ model: 'gpt-6-luna', pairCount: 20, coveredPairCount: 0, triggerChars: 10 }), false);
-  assert.equal(shouldCompact(pairs(20), { model: 'gpt-6-luna', triggerChars: 10 }), false);
+test('shouldCompact：显式 compactionSupported=false 的模型恒 false；也不因 chars 触发', () => {
+  const disabled = { id: 'gpt-6-luna', compactionSupported: false };
+  assert.equal(shouldCompact({ model: 'gpt-6-luna', modelEntry: disabled, pairCount: 20, coveredPairCount: 0 }), false);
+  assert.equal(shouldCompact({ model: 'gpt-6-luna', modelEntry: disabled, pairCount: 20, coveredPairCount: 0, triggerChars: 10 }), false);
+  assert.equal(shouldCompact(pairs(20), { model: 'gpt-6-luna', modelEntry: disabled, triggerChars: 10 }), false);
 });
 
 test('shouldCompact：messages 形式 + 旧 triggerChars 仅作网关兜底（支持模型）', () => {

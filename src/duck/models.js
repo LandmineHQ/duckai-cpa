@@ -1,362 +1,763 @@
-// Duck.ai model catalog (source: duck.ai web bundle; recon 2026-11-01; v2 paid/free split).
+// Dynamic duck.ai model catalog engine (v2.72).
 //
-// Owned by the "duck-protocol" teammate. Keep in sync with docs/PROTOCOL.md and
-// docs/ADMIN_API_V2.md §4.
-//
-// v2 fields (per model):
-//   tier                     'free' | 'plus' | 'pro'      — minimum subscription tier
-//   paid                     boolean                      — requires a Duck.ai subscription (Plus/Pro)
-//   available                boolean                      — usable on an anonymous/public upstream session
-//   requires_subscription    boolean                      — alias of `paid` (ADMIN_API_V2 §4 spelling)
-//   supportedReasoningEfforts string[]                    — upstream `reasoningEffort` whitelist
-//   tools                    string[]                    — API-level tool names ('web_search' | 'image_generation')
-//   supportedTools           string[]                    — upstream tool names (WebSearch / GenerateImage / …)
-//   displayName              string                       — human readable name
-//
-// Free (anonymous) models — ADMIN_API_V2 §4: gpt-6-luna, gpt-5.4-mini, claude-haiku-4-5,
-// mistral-small-2603, tinfoil/gpt-oss-120b, tinfoil/gemma4-31b.
-// Paid (Plus/Pro) models: gpt-5.6-terra, gpt-5.6-sol, claude-sonnet-5-5, claude-opus-5-5.
+// Source of truth: upstream `GET /duckchat/v1/models` (`models`, `attachmentLimits`, `newChatDefault`).
+// No static model list, free/paid ID list, or compaction allow-list is hardcoded here.
+// Snapshots and native-summarize self-learning state are persisted in SQLite `meta` (data/duckai.db).
 
-const FREE_TIER = Object.freeze({ tier: 'free', paid: false, available: true, requires_subscription: false });
+import { openDatabase } from '../db.js';
 
-/** @type {Array<Record<string, any>>} */
-export const DUCK_MODELS = [
-  {
-    model: 'gpt-6-luna',
-    modelName: 'GPT-6',
-    modelVariant: 'Luna',
-    displayName: 'GPT-6 Luna',
-    shortName: '6 Luna',
-    createdBy: 'OpenAI',
-    modelType: 'reasoning',
-    ...FREE_TIER,
-    reasoningEfforts: ['none', 'low'],
-    supportedReasoningEfforts: ['none', 'low'],
-    tools: ['web_search', 'image_generation'],
-    supportedTools: ['WebSearch', 'RelatedSearchTerms', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection', 'LocationPrompt', 'GenerateImage'],
-    tiers: ['free', 'plus', 'pro'],
-    default: true,
-    costRank: 1
-  },
-  {
-    model: 'gpt-5.4-mini',
-    modelName: 'GPT-5.4',
-    modelVariant: 'mini',
-    displayName: 'GPT-5.4 mini',
-    shortName: '5.4 mini',
-    createdBy: 'OpenAI',
-    modelType: 'reasoning',
-    ...FREE_TIER,
-    reasoningEfforts: ['none', 'low', 'medium'],
-    supportedReasoningEfforts: ['none', 'low', 'medium'],
-    tools: ['web_search', 'image_generation'],
-    supportedTools: ['WebSearch', 'RelatedSearchTerms', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection', 'LocationPrompt', 'GenerateImage'],
-    tiers: ['free', 'plus', 'pro'],
-    costRank: 5
-  },
-  {
-    model: 'claude-haiku-4-5',
-    modelName: 'Claude',
-    modelVariant: 'Haiku 4.5',
-    displayName: 'Claude Haiku 4.5',
-    shortName: 'Haiku 4.5',
-    createdBy: 'Anthropic',
-    modelType: 'reasoning',
-    ...FREE_TIER,
-    reasoningEfforts: ['none', 'low'],
-    supportedReasoningEfforts: ['none', 'low'],
-    tools: ['web_search'],
-    supportedTools: ['WebSearch', 'RelatedSearchTerms', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection', 'LocationPrompt'],
-    tiers: ['free', 'plus', 'pro'],
-    costRank: 7
-  },
-  {
-    model: 'mistral-small-2603',
-    modelName: 'Mistral',
-    modelVariant: 'Small 4',
-    displayName: 'Mistral Small 4',
-    shortName: 'Mistral',
-    createdBy: 'Mistral AI',
-    modelType: 'general',
-    ...FREE_TIER,
-    reasoningEfforts: [],
-    supportedReasoningEfforts: [],
-    tools: [],
-    supportedTools: [],
-    tiers: ['free', 'plus', 'pro'],
-    isOpenSource: true,
-    costRank: 3
-  },
-  {
-    model: 'tinfoil/gpt-oss-120b',
-    modelName: 'gpt-oss',
-    modelVariant: '120B',
-    displayName: 'gpt-oss 120B',
-    shortName: 'gpt-oss',
-    createdBy: 'OpenAI',
-    modelType: 'reasoning',
-    ...FREE_TIER,
-    reasoningEfforts: ['low'],
-    supportedReasoningEfforts: ['low'],
-    tools: ['web_search'],
-    supportedTools: ['WebSearch', 'LocationPrompt', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection'],
-    tiers: ['free', 'plus', 'pro'],
-    isOpenSource: true,
-    isEncrypted: true,
-    costRank: 6
-  },
-  {
-    model: 'tinfoil/gemma4-31b',
-    modelName: 'Gemma 4',
-    modelVariant: '31B',
-    displayName: 'Gemma 4 31B',
-    shortName: 'Gemma',
-    createdBy: 'Google',
-    modelType: 'reasoning',
-    ...FREE_TIER,
-    reasoningEfforts: ['none', 'low'],
-    supportedReasoningEfforts: ['none', 'low'],
-    tools: ['web_search'],
-    supportedTools: ['WebSearch', 'LocationPrompt', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection'],
-    tiers: ['free', 'plus', 'pro'],
-    isOpenSource: true,
-    isEncrypted: true,
-    costRank: 4
-  },
-  {
-    model: 'gpt-5.6-terra',
-    modelName: 'GPT-5.6',
-    modelVariant: 'Terra',
-    displayName: 'GPT-5.6 Terra',
-    shortName: '5.6 Terra',
-    createdBy: 'OpenAI',
-    modelType: 'reasoning',
-    tier: 'plus',
-    paid: true,
-    available: false,
-    requires_subscription: true,
-    reasoningEfforts: ['none', 'low', 'medium'],
-    supportedReasoningEfforts: ['none', 'low', 'medium'],
-    tools: ['web_search', 'image_generation'],
-    supportedTools: ['WebSearch', 'RelatedSearchTerms', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection', 'LocationPrompt', 'GenerateImage'],
-    tiers: ['plus', 'pro'],
-    costRank: 8
-  },
-  {
-    model: 'gpt-5.6-sol',
-    modelName: 'GPT-5.6',
-    modelVariant: 'Sol',
-    displayName: 'GPT-5.6 Sol',
-    shortName: '5.6-Sol',
-    createdBy: 'OpenAI',
-    modelType: 'reasoning',
-    tier: 'pro',
-    paid: true,
-    available: false,
-    requires_subscription: true,
-    reasoningEfforts: ['none', 'low', 'medium'],
-    supportedReasoningEfforts: ['none', 'low', 'medium'],
-    tools: ['web_search', 'image_generation'],
-    supportedTools: ['WebSearch', 'RelatedSearchTerms', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection', 'LocationPrompt', 'GenerateImage'],
-    tiers: ['pro'],
-    costRank: 10
-  },
-  {
-    model: 'claude-sonnet-5-5',
-    modelName: 'Claude',
-    modelVariant: 'Sonnet 5.5',
-    displayName: 'Claude Sonnet 5.5',
-    shortName: 'Sonnet 5.5',
-    createdBy: 'Anthropic',
-    modelType: 'reasoning',
-    tier: 'plus',
-    paid: true,
-    available: false,
-    requires_subscription: true,
-    reasoningEfforts: ['none', 'low'],
-    supportedReasoningEfforts: ['none', 'low'],
-    tools: ['web_search', 'image_generation'],
-    supportedTools: ['WebSearch', 'RelatedSearchTerms', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection', 'LocationPrompt', 'GenerateImage', 'WritingBlocks'],
-    tiers: ['plus', 'pro'],
-    costRank: 9
-  },
-  {
-    model: 'claude-opus-5-5',
-    modelName: 'Claude',
-    modelVariant: 'Opus 5.5',
-    displayName: 'Claude Opus 5.5',
-    shortName: 'Opus 5.5',
-    createdBy: 'Anthropic',
-    modelType: 'reasoning',
-    tier: 'pro',
-    paid: true,
-    available: false,
-    requires_subscription: true,
-    reasoningEfforts: ['none', 'low', 'medium'],
-    supportedReasoningEfforts: ['none', 'low', 'medium'],
-    tools: ['web_search', 'image_generation'],
-    supportedTools: ['WebSearch', 'RelatedSearchTerms', 'FindInDocument', 'ReadDocument', 'ReadDocumentSelection', 'LocationPrompt', 'GenerateImage', 'WritingBlocks'],
-    tiers: ['pro'],
-    costRank: 11
-  }
-];
-
-// ---------------------------------------------------------------------------
-// v2.11 context/compact metadata
-// ---------------------------------------------------------------------------
-
-/**
- * v2.20 实测（docs/CONTEXT-TOKENS.md §B，scripts/limit-probe-gateway.mjs）：
- *   - 单条消息：19,500 字符通过 / 19,600 字符被拒（中英文同一字符边界 → 按字符不按 token）
- *   - duck.ai 前端 `inputCharLimit`=16,000 是 UI 软限制，不是服务端硬限制
- *   - 输出长度实测下界：gpt-6-luna 6,427 字符、gpt-5.4-mini 4,335 字符
- */
 export const DEFAULT_CONTEXT_WINDOW_CHARS = 20000;
-/** 单条消息实测安全值（19,500 通过；19,600 被上游拒绝）。 */
 export const DEFAULT_MAX_INPUT_CHARS = 19500;
-/** No upstream output-token value is published in the catalog → conservative estimate. */
+export const DEFAULT_INPUT_CHAR_LIMIT = 16000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
+export const DEFAULT_CATALOG_TTL_MS = 15 * 60 * 1000;
+export const LAZY_RETRY_COOLDOWN_MS = 15 * 1000;
+export const SUMMARIZE_UNSUPPORTED_TTL_MS = 24 * 60 * 60 * 1000;
 
-for (const model of DUCK_MODELS) {
-  if (!Number.isFinite(model.contextWindowChars)) model.contextWindowChars = DEFAULT_CONTEXT_WINDOW_CHARS;
-  if (!Number.isFinite(model.maxInputChars)) model.maxInputChars = DEFAULT_MAX_INPUT_CHARS;
-  if (model.inputCharLimit === undefined) model.inputCharLimit = 16000;
-  if (!Number.isFinite(model.maxOutputTokens)) {
-    model.maxOutputTokens = DEFAULT_MAX_OUTPUT_TOKENS;
-    model.maxOutputTokensEstimated = true;
-  } else if (model.maxOutputTokensEstimated === undefined) {
-    model.maxOutputTokensEstimated = false;
+export const REASONING_EFFORT_ORDER = Object.freeze(['none', 'minimal', 'low', 'medium', 'high']);
+
+export const PROVIDER_DISPLAY_NAMES = Object.freeze({
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  mistral: 'Mistral AI',
+  google: 'Google',
+  tinfoil: 'Tinfoil',
+  duckduckgo: 'DuckDuckGo'
+});
+
+const META_KEY_SNAPSHOT = 'model_catalog.snapshot';
+const META_KEY_SUMMARIZE_UNSUPPORTED = 'model_catalog.summarize_unsupported';
+
+function normalizeStringList(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
   }
-  const tools = Array.isArray(model.tools) ? model.tools : [];
-  model.capabilities = {
-    webSearch: tools.includes('web_search'),
-    imageGeneration: tools.includes('image_generation'),
-    reasoningEfforts: [...(model.supportedReasoningEfforts || [])],
-    tier: model.tier,
-    contextWindowChars: model.contextWindowChars,
-    maxInputChars: model.maxInputChars,
-    maxOutputTokens: model.maxOutputTokens,
-    maxOutputTokensEstimated: model.maxOutputTokensEstimated
-  };
+  return out;
 }
 
-export const DEFAULT_MODEL = 'gpt-6-luna';
+function normalizeLowerTierList(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const tier = item.trim().toLowerCase();
+    if (!tier || seen.has(tier)) continue;
+    seen.add(tier);
+    out.push(tier);
+  }
+  return out;
+}
 
-export const MODEL_ALIASES = {
-  'gpt-6': 'gpt-6-luna',
-  gpt6: 'gpt-6-luna',
-  duck: 'gpt-6-luna'
-};
+function normalizeApiToolName(tool) {
+  const value = typeof tool === 'string' ? tool.trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+  if (value === 'websearch' || value === 'web_search' || value === 'web_search_preview') return 'web_search';
+  if (
+    value === 'generateimage' ||
+    value === 'generate_image' ||
+    value === 'image_generation' ||
+    value === 'imagegen'
+  ) {
+    return 'image_generation';
+  }
+  return null;
+}
 
-/** Free (anonymous) models exposed by the gateway catalog. */
-export const FREE_MODELS = DUCK_MODELS.filter((model) => !model.paid).map((model) => model.model);
+function normalizeApiTools(tools) {
+  if (!Array.isArray(tools)) return [];
+  const set = new Set();
+  for (const tool of tools) {
+    const normalized = normalizeApiToolName(tool);
+    if (normalized) set.add(normalized);
+  }
+  return ['web_search', 'image_generation'].filter((tool) => set.has(tool));
+}
 
-/** Subscription-only (Plus/Pro) models. Requests need `duck.allowPaidModels=true`. */
-export const PAID_MODELS = DUCK_MODELS.filter((model) => model.paid).map((model) => model.model);
+function normalizeReasoningEfforts(raw) {
+  const list = Array.isArray(raw.supportedReasoningEffort)
+    ? raw.supportedReasoningEffort
+    : Array.isArray(raw.supportedReasoningEfforts)
+      ? raw.supportedReasoningEfforts
+      : Array.isArray(raw.reasoningEfforts)
+        ? raw.reasoningEfforts
+        : [];
+  const set = new Set(list.filter((item) => typeof item === 'string').map((item) => item.trim().toLowerCase()));
+  return REASONING_EFFORT_ORDER.filter((effort) => set.has(effort));
+}
+
+function normalizeReasoningEffortAccess(raw) {
+  if (!Array.isArray(raw)) return null;
+  const list = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim().toLowerCase() : '';
+    if (!id) continue;
+    list.push({
+      id,
+      accessTier: normalizeLowerTierList(item.accessTier),
+      entityHasAccess: typeof item.entityHasAccess === 'boolean' ? item.entityHasAccess : null
+    });
+  }
+  return list.length ? list : null;
+}
 
 /**
- * @param {string | null | undefined} id
- * @returns {Record<string, any> | null}
+ * Normalize one raw model object (from upstream `/duckchat/v1/models` or a minimal injected catalog entry)
+ * into the canonical gateway model shape. Paid/tier classification is derived exclusively from `accessTier`
+ * (or explicit `paid` when `accessTier` is absent); no hardcoded model IDs are consulted.
  */
-export function findModel(id) {
+export function normalizeUpstreamModel(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = String(raw.id ?? raw.model ?? '').trim();
   if (!id) return null;
-  const normalized = MODEL_ALIASES[id] || id;
-  const prefixed = normalized.startsWith('duck-') ? normalized.slice(5) : normalized;
-  return (
-    DUCK_MODELS.find((model) => model.model === normalized) ||
-    DUCK_MODELS.find((model) => model.model === prefixed) ||
-    null
-  );
-}
 
-/** @param {string | null | undefined} id */
-export function isPaidModel(id) {
-  const model = findModel(id);
-  return Boolean(model && model.paid);
-}
+  const provider =
+    typeof raw.provider === 'string' && raw.provider.trim()
+      ? raw.provider.trim().toLowerCase()
+      : typeof raw.createdBy === 'string' && raw.createdBy.trim()
+        ? raw.createdBy.trim().toLowerCase()
+        : null;
 
-/** @param {string | null | undefined} id @returns {'free'|'plus'|'pro'|null} */
-export function getModelTier(id) {
-  const model = findModel(id);
-  return model ? model.tier : null;
-}
+  const createdBy =
+    (typeof raw.createdBy === 'string' && raw.createdBy.trim()) ||
+    (provider && PROVIDER_DISPLAY_NAMES[provider]) ||
+    provider ||
+    'duck.ai';
 
-/** @param {string | null | undefined} id */
-export function getModelDisplayName(id) {
-  const model = findModel(id);
-  return model ? model.displayName : null;
-}
-
-/**
- * Resolve gateway availability for a model request.
- *
- * - unknown model → `{ found: false, available: false, reason: 'unknown_model' }`
- * - free model    → `{ found: true, available: true, paid: false }`
- * - paid model    → available only when `allowPaidModels` is true; otherwise
- *                   `{ found: true, available: false, paid: true, reason: 'model_requires_subscription' }`
- *
- * @param {string | null | undefined} id
- * @param {{ allowPaidModels?: boolean }} [options]
- * @returns {{ found: boolean, available: boolean, paid: boolean, requiresSubscription: boolean, tier: string|null, model: Record<string, any>|null, reason: string|null }}
- */
-export function resolveModelAvailability(id, options = {}) {
-  const model = findModel(id);
-  if (!model) {
-    return { found: false, available: false, paid: false, requiresSubscription: false, tier: null, model: null, reason: 'unknown_model' };
+  const accessTier = normalizeLowerTierList(raw.accessTier ?? raw.tiers);
+  let paid;
+  let tier;
+  if (accessTier.length > 0) {
+    paid = !accessTier.includes('free');
+    tier = accessTier.includes('free')
+      ? 'free'
+      : accessTier.includes('plus')
+        ? 'plus'
+        : accessTier.includes('pro')
+          ? 'pro'
+          : accessTier[0];
+  } else {
+    paid = raw.paid === true || raw.requires_subscription === true;
+    const explicitTier = typeof raw.tier === 'string' ? raw.tier.trim().toLowerCase() : '';
+    tier = explicitTier || (paid ? 'plus' : 'free');
   }
-  const allowPaidModels = options.allowPaidModels === true;
-  const available = model.paid ? allowPaidModels : model.available !== false;
+
+  const supportedTools = normalizeStringList(raw.supportedTools ?? raw.upstreamTools);
+  const apiToolsSource = Array.isArray(raw.tools) && raw.tools.length > 0 ? raw.tools : supportedTools;
+  const tools = normalizeApiTools(apiToolsSource);
+  // Also check upstream canonical names directly so raw supportedTools like ["WebSearch"] map to web_search.
+  for (const upstreamTool of supportedTools) {
+    const mapped = normalizeApiToolName(upstreamTool);
+    if (mapped && !tools.includes(mapped)) tools.push(mapped);
+  }
+  const normalizedTools = ['web_search', 'image_generation'].filter((t) => tools.includes(t));
+
+  const supportedReasoningEfforts = normalizeReasoningEfforts(raw);
+  const reasoningEffortAccess = normalizeReasoningEffortAccess(raw.reasoningEffortAccess);
+
+  const modelName = typeof raw.modelName === 'string' ? raw.modelName.trim() : '';
+  const modelVariant = typeof raw.modelVariant === 'string' ? raw.modelVariant.trim() : '';
+  const joined = [modelName, modelVariant].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  const name =
+    (typeof raw.name === 'string' && raw.name.trim()) ||
+    (typeof raw.displayName === 'string' && raw.displayName.trim()) ||
+    (typeof raw.display_name === 'string' && raw.display_name.trim()) ||
+    joined ||
+    id;
+
+  const shortName =
+    (typeof raw.modelShortName === 'string' && raw.modelShortName.trim()) ||
+    (typeof raw.shortName === 'string' && raw.shortName.trim()) ||
+    undefined;
+
+  const inputCharLimit = Number.isFinite(Number(raw.inputCharLimit))
+    ? Math.trunc(Number(raw.inputCharLimit))
+    : DEFAULT_INPUT_CHAR_LIMIT;
+
+  const supportsImageUpload =
+    typeof raw.supportsImageUpload === 'boolean'
+      ? raw.supportsImageUpload
+      : typeof raw.inputImageSupport === 'boolean'
+        ? raw.inputImageSupport
+        : Boolean(raw.inputImageSupport?.isAvailable)
+          ? true
+          : null;
+
+  const supportedFileTypes = normalizeStringList(raw.supportedFileTypes);
+  const assistantPrefillUnsupported = raw.assistantPrefillUnsupported === true;
+  const settingId = raw.settingId != null && String(raw.settingId).trim() ? String(raw.settingId).trim() : null;
+  const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : null;
+  const entityHasAccess = typeof raw.entityHasAccess === 'boolean' ? raw.entityHasAccess : null;
+  const isOpenSource = raw.isOpenSource === true;
+  const isEncrypted = raw.isEncrypted === true || provider === 'tinfoil';
+
+  const modelType =
+    typeof raw.modelType === 'string' && raw.modelType.trim()
+      ? raw.modelType.trim()
+      : supportedReasoningEfforts.length > 0
+        ? 'reasoning'
+        : 'general';
+
+  const reasoningEfforts = [...supportedReasoningEfforts];
+  const compactionExplicit =
+    typeof raw.compactionSupported === 'boolean' ? raw.compactionSupported : null;
+
+  const contextWindowChars = Number.isFinite(raw.contextWindowChars)
+    ? raw.contextWindowChars
+    : Number.isFinite(raw.maxInputChars)
+      ? raw.maxInputChars
+      : Number.isFinite(raw.inputCharLimit)
+        ? raw.inputCharLimit
+        : DEFAULT_CONTEXT_WINDOW_CHARS;
+  const maxInputChars = Number.isFinite(raw.maxInputChars)
+    ? raw.maxInputChars
+    : DEFAULT_MAX_INPUT_CHARS;
+  const maxOutputTokens = Number.isFinite(raw.maxOutputTokens)
+    ? raw.maxOutputTokens
+    : DEFAULT_MAX_OUTPUT_TOKENS;
+  const maxOutputTokensEstimated =
+    typeof raw.maxOutputTokensEstimated === 'boolean'
+      ? raw.maxOutputTokensEstimated
+      : !Number.isFinite(raw.maxOutputTokens);
+  const maxInputTokensEstimate = Math.max(1, Math.floor(maxInputChars / 3));
+
+  const capabilities = {
+    webSearch: normalizedTools.includes('web_search'),
+    imageGeneration: normalizedTools.includes('image_generation'),
+    reasoningEfforts,
+    reasoningEffortAccess,
+    tier,
+    accessTier,
+    supportsImageUpload,
+    supportedFileTypes,
+    assistantPrefillUnsupported,
+    contextWindowChars,
+    maxInputChars,
+    maxInputTokensEstimate,
+    inputCharLimit,
+    maxOutputTokens,
+    maxOutputTokensEstimated,
+    activationTargetPairCount: 0,
+    compactionThresholdTokens: null
+  };
+
+  const model = {
+    model: id,
+    id,
+    provider,
+    modelName: modelName || name,
+    modelVariant: modelVariant || '',
+    displayName: name,
+    name,
+    display_name: name,
+    ...(shortName ? { shortName } : {}),
+    createdBy,
+    modelType,
+    paid,
+    tier,
+    accessTier,
+    tiers: accessTier,
+    available: !paid,
+    requires_subscription: paid,
+    reasoningEfforts,
+    supportedReasoningEfforts: reasoningEfforts,
+    supportedReasoningEffort: reasoningEfforts,
+    reasoning: reasoningEfforts.length > 0,
+    reasoningEffortAccess,
+    tools: normalizedTools,
+    supportedTools,
+    upstreamTools: supportedTools,
+    supportsImageUpload,
+    supportedFileTypes,
+    assistantPrefillUnsupported,
+    settingId,
+    label,
+    entityHasAccess,
+    isOpenSource,
+    isEncrypted,
+    costRank: Number.isFinite(raw.costRank) ? raw.costRank : null,
+    default: raw.default === true,
+    inputCharLimit,
+    contextWindowChars,
+    maxInputChars,
+    maxInputTokensEstimate,
+    maxOutputTokens,
+    maxOutputTokensEstimated,
+    compactionExplicit,
+    compactionSupported: compactionExplicit !== false,
+    activationTargetPairCount: 0,
+    compactionTrigger: compactionExplicit !== false ? 'tokens' : null,
+    compactionThresholdTokens: null,
+    sessionLimitBehavior: compactionExplicit !== false ? 'summarize_and_continue' : 'new_chat',
+    capabilities
+  };
+  return model;
+}
+
+export function normalizeAttachmentLimitBucket(bucket) {
+  if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) return null;
+  const filesRaw = bucket.files && typeof bucket.files === 'object' ? bucket.files : {};
+  const imagesRaw = bucket.images && typeof bucket.images === 'object' ? bucket.images : {};
+  const num = (value) => (Number.isFinite(Number(value)) && Number(value) >= 0 ? Math.trunc(Number(value)) : null);
   return {
-    found: true,
-    available,
-    paid: Boolean(model.paid),
-    requiresSubscription: Boolean(model.requires_subscription),
-    tier: model.tier,
-    model,
-    reason: available ? null : 'model_requires_subscription'
+    files: {
+      maxPerConversation: num(filesRaw.maxPerConversation),
+      maxFileSizeMB: num(filesRaw.maxFileSizeMB),
+      maxTotalFileSizeBytes: num(filesRaw.maxTotalFileSizeBytes),
+      maxPagesPerFile: num(filesRaw.maxPagesPerFile)
+    },
+    images: {
+      maxPerTurn: num(imagesRaw.maxPerTurn),
+      maxPerConversation: num(imagesRaw.maxPerConversation),
+      maxInputCharsWithAttachments: num(imagesRaw.maxInputCharsWithAttachments)
+    }
   };
 }
 
-/** Catalog shaped for `GET /v1/models` consumers (ADMIN_API_V2 §4 field names). */
-export function getApiModelCatalog() {
-  return DUCK_MODELS.map((model) => ({
-    ...model,
-    id: model.model,
-    owned_by: model.createdBy,
-    display_name: model.displayName,
-    reasoning: model.modelType === 'reasoning',
-    supported_reasoning_efforts: [...model.supportedReasoningEfforts],
-    requires_subscription: Boolean(model.requires_subscription)
-  }));
+export function normalizeAttachmentLimits(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result = {};
+  for (const [tierKey, bucket] of Object.entries(raw)) {
+    const key = typeof tierKey === 'string' ? tierKey.trim().toLowerCase() : '';
+    if (!key) continue;
+    const normalized = normalizeAttachmentLimitBucket(bucket);
+    if (normalized) result[key] = normalized;
+  }
+  return result;
+}
+
+export function normalizeUpstreamModelsPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.models)) {
+    return null;
+  }
+  const models = [];
+  const seen = new Set();
+  for (const item of raw.models) {
+    const normalized = normalizeUpstreamModel(item);
+    if (!normalized || seen.has(normalized.model)) continue;
+    seen.add(normalized.model);
+    models.push(normalized);
+  }
+  const attachmentLimits = normalizeAttachmentLimits(raw.attachmentLimits);
+  const newChatDefaultRaw =
+    raw.newChatDefault && typeof raw.newChatDefault === 'object' && !Array.isArray(raw.newChatDefault)
+      ? raw.newChatDefault
+      : null;
+  const newChatDefault =
+    newChatDefaultRaw && typeof newChatDefaultRaw.modelId === 'string' && newChatDefaultRaw.modelId.trim()
+      ? {
+          modelId: newChatDefaultRaw.modelId.trim(),
+          reasoningEffort:
+            typeof newChatDefaultRaw.reasoningEffort === 'string' && newChatDefaultRaw.reasoningEffort.trim()
+              ? newChatDefaultRaw.reasoningEffort.trim().toLowerCase()
+              : 'none'
+        }
+      : null;
+  const summarizeUnsupported =
+    raw.summarizeUnsupported && typeof raw.summarizeUnsupported === 'object' && !Array.isArray(raw.summarizeUnsupported)
+      ? { ...raw.summarizeUnsupported }
+      : {};
+  return { models, attachmentLimits, newChatDefault, summarizeUnsupported };
 }
 
 /**
- * Model capability descriptor (v2.11). Unknown model ids yield `null`.
- * @param {string | null | undefined} id
- * @returns {null | {
- *   model: string, displayName: string, tier: string, paid: boolean,
- *   webSearch: boolean, imageGeneration: boolean, reasoningEfforts: string[],
- *   contextWindowChars: number, maxInputChars: number,
- *   maxOutputTokens: number, maxOutputTokensEstimated: boolean,
- *   capabilities: Record<string, any>
- * }}
+ * Allowed reasoning efforts for a model under an optional identity tier.
+ * When `tier` is provided and `modelEntry.reasoningEffortAccess` is present, filters by
+ * `accessTier.includes(tier)`; otherwise falls back to the model's full supported list.
  */
-export function getModelCapabilities(id) {
-  const model = findModel(id);
-  if (!model) return null;
-  const capabilities = model.capabilities || {};
-  return {
-    model: model.model,
-    displayName: model.displayName,
-    tier: model.tier,
-    paid: Boolean(model.paid),
-    webSearch: capabilities.webSearch === true,
-    imageGeneration: capabilities.imageGeneration === true,
-    reasoningEfforts: [...(capabilities.reasoningEfforts || model.supportedReasoningEfforts || [])],
-    contextWindowChars: capabilities.contextWindowChars ?? model.contextWindowChars ?? DEFAULT_CONTEXT_WINDOW_CHARS,
-    maxInputChars: capabilities.maxInputChars ?? model.maxInputChars ?? DEFAULT_CONTEXT_WINDOW_CHARS,
-    maxOutputTokens: capabilities.maxOutputTokens ?? model.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
-    maxOutputTokensEstimated: capabilities.maxOutputTokensEstimated ?? model.maxOutputTokensEstimated !== false,
-    capabilities: { ...capabilities }
-  };
+export function getAllowedReasoningEfforts(modelEntry, tier = null) {
+  if (!modelEntry) return [];
+  const base = Array.isArray(modelEntry.reasoningEfforts)
+    ? modelEntry.reasoningEfforts
+    : Array.isArray(modelEntry.supportedReasoningEfforts)
+      ? modelEntry.supportedReasoningEfforts
+      : Array.isArray(modelEntry.supportedReasoningEffort)
+        ? modelEntry.supportedReasoningEffort
+        : [];
+  const normalizedTier = typeof tier === 'string' && tier.trim() ? tier.trim().toLowerCase() : null;
+  const access = Array.isArray(modelEntry.reasoningEffortAccess)
+    ? modelEntry.reasoningEffortAccess
+    : Array.isArray(modelEntry.capabilities?.reasoningEffortAccess)
+      ? modelEntry.capabilities.reasoningEffortAccess
+      : null;
+  if (!normalizedTier || !access || !access.length) {
+    return [...base];
+  }
+  const allowed = new Set();
+  for (const item of access) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id.trim().toLowerCase() : '';
+    if (!id) continue;
+    const tiers = Array.isArray(item.accessTier) ? item.accessTier.map((t) => String(t).toLowerCase()) : [];
+    if (tiers.includes(normalizedTier)) allowed.add(id);
+  }
+  const filtered = base.filter((effort) => allowed.has(String(effort).toLowerCase()));
+  return filtered;
 }
+
+export class ModelCatalogStore {
+  constructor({ dataDir = null, logger = null, ttlMs = DEFAULT_CATALOG_TTL_MS } = {}) {
+    this.dataDir = dataDir;
+    this.logger = logger;
+    this.ttlMs = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : DEFAULT_CATALOG_TTL_MS;
+    this.dbHandle = null;
+    this._initialized = false;
+    this._loadPromise = null;
+    this._models = [];
+    this._attachmentLimits = {};
+    this._newChatDefault = null;
+    this._source = 'empty';
+    this._fetchedAt = null;
+    this._etag = null;
+    this._lastError = null;
+    this._lastAttemptAt = null;
+    this._summarizeUnsupported = {};
+  }
+
+  async init() {
+    if (this._initialized) return this;
+    if (this._loadPromise) return this._loadPromise;
+    this._loadPromise = (async () => {
+      await this.loadFromDb();
+      this._initialized = true;
+      return this;
+    })().finally(() => {
+      this._loadPromise = null;
+    });
+    return this._loadPromise;
+  }
+
+  async _ensureDb() {
+    if (this.dbHandle) return this.dbHandle;
+    if (!this.dataDir) return null;
+    try {
+      this.dbHandle = await openDatabase({ dataDir: this.dataDir, logger: this.logger });
+      return this.dbHandle;
+    } catch (error) {
+      this.logger?.warn?.('[model-catalog] sqlite unavailable; running in-memory only', { error: error?.message });
+      return null;
+    }
+  }
+
+  async loadFromDb() {
+    const db = await this._ensureDb();
+    if (!db) return;
+    try {
+      const rawSnapshot = db.getMeta(META_KEY_SNAPSHOT, null);
+      if (rawSnapshot) {
+        const parsed = JSON.parse(rawSnapshot);
+        const normalized = normalizeUpstreamModelsPayload(parsed);
+        if (normalized && normalized.models.length > 0) {
+          this._models = normalized.models;
+          this._attachmentLimits = normalized.attachmentLimits;
+          this._newChatDefault = normalized.newChatDefault;
+          this._fetchedAt = Number.isFinite(Number(parsed.fetchedAt)) ? Number(parsed.fetchedAt) : null;
+          this._etag = typeof parsed.etag === 'string' && parsed.etag ? parsed.etag : null;
+          this._source = 'cache';
+          this._lastError = null;
+          if (parsed.summarizeUnsupported && typeof parsed.summarizeUnsupported === 'object') {
+            this._summarizeUnsupported = { ...parsed.summarizeUnsupported };
+          }
+        }
+      }
+      const rawUnsupported = db.getMeta(META_KEY_SUMMARIZE_UNSUPPORTED, null);
+      if (rawUnsupported) {
+        const parsed = JSON.parse(rawUnsupported);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          this._summarizeUnsupported = { ...this._summarizeUnsupported, ...parsed };
+        }
+      }
+    } catch (error) {
+      this.logger?.warn?.('[model-catalog] failed to load cached catalog from sqlite', { error: error?.message });
+    }
+  }
+
+  _persistSnapshot() {
+    if (!this.dbHandle) return;
+    try {
+      this.dbHandle.setMeta(
+        META_KEY_SNAPSHOT,
+        JSON.stringify({
+          schemaVersion: 1,
+          fetchedAt: this._fetchedAt,
+          etag: this._etag,
+          models: this._models.map((m) => ({
+            id: m.model,
+            provider: m.provider,
+            name: m.name,
+            modelShortName: m.shortName,
+            modelName: m.modelName,
+            modelVariant: m.modelVariant,
+            settingId: m.settingId,
+            supportsImageUpload: m.supportsImageUpload,
+            supportedTools: m.supportedTools,
+            supportedReasoningEffort: m.supportedReasoningEfforts,
+            reasoningEffortAccess: m.reasoningEffortAccess,
+            accessTier: m.accessTier,
+            supportedFileTypes: m.supportedFileTypes,
+            assistantPrefillUnsupported: m.assistantPrefillUnsupported,
+            entityHasAccess: m.entityHasAccess,
+            label: m.label,
+            inputCharLimit: m.inputCharLimit,
+            modelType: m.modelType,
+            isOpenSource: m.isOpenSource,
+            isEncrypted: m.isEncrypted
+          })),
+          attachmentLimits: this._attachmentLimits,
+          newChatDefault: this._newChatDefault,
+          summarizeUnsupported: this._summarizeUnsupported
+        })
+      );
+    } catch (error) {
+      this.logger?.warn?.('[model-catalog] failed to persist snapshot to sqlite', { error: error?.message });
+    }
+  }
+
+  _persistSummarizeUnsupported() {
+    if (!this.dbHandle) return;
+    try {
+      this.dbHandle.setMeta(META_KEY_SUMMARIZE_UNSUPPORTED, JSON.stringify(this._summarizeUnsupported));
+    } catch (error) {
+      this.logger?.warn?.('[model-catalog] failed to persist summarize_unsupported', { error: error?.message });
+    }
+  }
+
+  _withDynamicState(model) {
+    const unsupported = this.isNativeSummarizeUnsupported(model.model);
+    const compactionSupported = model.compactionExplicit === false ? false : !unsupported;
+    return {
+      ...model,
+      available: !model.paid,
+      compactionSupported,
+      compactionTrigger: compactionSupported ? 'tokens' : null,
+      compactionThresholdTokens: null,
+      sessionLimitBehavior: compactionSupported ? 'summarize_and_continue' : 'new_chat',
+      capabilities: {
+        ...model.capabilities,
+        compactionSupported,
+        compactionTrigger: compactionSupported ? 'tokens' : null,
+        compactionThresholdTokens: null,
+        sessionLimitBehavior: compactionSupported ? 'summarize_and_continue' : 'new_chat'
+      }
+    };
+  }
+
+  _resolveDefaultId(models = this._models) {
+    if (!models.length) return null;
+    const byId = new Map(models.map((m) => [m.model, m]));
+    const defaultId = this._newChatDefault?.modelId;
+    if (defaultId && byId.has(defaultId)) return defaultId;
+    const firstFree = models.find((m) => !m.paid);
+    return (firstFree || models[0]).model;
+  }
+
+  _decorateModelList(models) {
+    const defaultId = this._resolveDefaultId(models);
+    return models.map((m) => {
+      const dynamic = this._withDynamicState(m);
+      return {
+        ...dynamic,
+        default: m.model === defaultId
+      };
+    });
+  }
+
+  setSnapshot(rawPayload, { source = 'upstream', etag = null, fetchedAt = Date.now(), persist = true } = {}) {
+    const normalized = normalizeUpstreamModelsPayload(rawPayload);
+    if (!normalized) {
+      throw new Error('invalid upstream model catalog payload');
+    }
+    this._models = normalized.models;
+    this._attachmentLimits = normalized.attachmentLimits;
+    this._newChatDefault = normalized.newChatDefault;
+    this._source = source;
+    this._fetchedAt = Number.isFinite(Number(fetchedAt)) ? Number(fetchedAt) : Date.now();
+    this._etag = typeof etag === 'string' && etag ? etag : null;
+    this._lastError = null;
+    this._lastAttemptAt = this._fetchedAt;
+    if (persist) {
+      this._persistSnapshot();
+    }
+    return this.getSnapshot();
+  }
+
+  touchNotModified({ etag = null, fetchedAt = Date.now() } = {}) {
+    this._fetchedAt = Number.isFinite(Number(fetchedAt)) ? Number(fetchedAt) : Date.now();
+    this._lastAttemptAt = this._fetchedAt;
+    if (typeof etag === 'string' && etag) this._etag = etag;
+    this._lastError = null;
+    if (this._models.length > 0) {
+      this._source = 'upstream';
+      this._persistSnapshot();
+    }
+    return this.getSnapshot();
+  }
+
+  recordFetchFailure(error) {
+    this._lastError = typeof error === 'string' ? error : error?.message || 'model catalog fetch failed';
+    this._lastAttemptAt = Date.now();
+    return this.getSnapshot();
+  }
+
+  getModels() {
+    return this._decorateModelList(this._models);
+  }
+
+  hasModels() {
+    return this._models.length > 0;
+  }
+
+  isFresh(now = Date.now()) {
+    if (this._models.length === 0 || !this._fetchedAt) return false;
+    return now - this._fetchedAt < this.ttlMs;
+  }
+
+  getSnapshot() {
+    const models = this.getModels();
+    const defaultModel = this.getDefaultModelId(null, null);
+    return {
+      schemaVersion: 1,
+      source: models.length > 0 ? this._source : 'empty',
+      fetchedAt: this._fetchedAt,
+      etag: this._etag,
+      lastError: this._lastError,
+      lastAttemptAt: this._lastAttemptAt,
+      models,
+      attachmentLimits: { ...this._attachmentLimits },
+      newChatDefault: this._newChatDefault ? { ...this._newChatDefault } : null,
+      defaultModel
+    };
+  }
+
+  getSummary() {
+    const models = this._models;
+    const defaultModel = this._resolveDefaultId(models);
+    return {
+      source: models.length > 0 ? this._source : 'empty',
+      count: models.length,
+      fetchedAt: this._fetchedAt,
+      etag: this._etag,
+      lastAttemptAt: this._lastAttemptAt,
+      lastError: this._lastError,
+      defaultModel,
+      newChatDefault: this._newChatDefault ? { ...this._newChatDefault } : null,
+      attachmentLimits: { ...this._attachmentLimits },
+      summarizeUnsupportedCount: Object.keys(this._summarizeUnsupported).length
+    };
+  }
+
+  findModel(id, aliasMap = null) {
+    if (!id) return null;
+    const raw = String(id).trim();
+    if (!raw) return null;
+    const models = this.getModels();
+    const resolveOne = (candidate) => {
+      if (!candidate) return null;
+      const target = String(candidate).trim();
+      const stripped = target.startsWith('duck-') ? target.slice(5) : target;
+      return (
+        models.find((m) => m.model === target) ||
+        models.find((m) => m.model === stripped) ||
+        models.find((m) => m.model.toLowerCase() === target.toLowerCase()) ||
+        models.find((m) => m.model.toLowerCase() === stripped.toLowerCase()) ||
+        null
+      );
+    };
+    if (aliasMap && typeof aliasMap === 'object' && !Array.isArray(aliasMap)) {
+      const mapped = aliasMap[raw] ?? aliasMap[raw.toLowerCase()];
+      if (typeof mapped === 'string' && mapped.trim()) {
+        const found = resolveOne(mapped);
+        if (found) return found;
+      }
+    }
+    return resolveOne(raw);
+  }
+
+  getDefaultModelId(configuredDefault = null, aliasMap = null) {
+    const models = this.getModels();
+    if (!models.length) return null;
+    if (typeof configuredDefault === 'string' && configuredDefault.trim()) {
+      const found = this.findModel(configuredDefault.trim(), aliasMap);
+      if (found) return found.model;
+    }
+    return this._resolveDefaultId(models);
+  }
+
+  getAttachmentLimits(tier = 'free') {
+    const key = typeof tier === 'string' && tier.trim() ? tier.trim().toLowerCase() : 'free';
+    if (this._attachmentLimits[key]) return { ...this._attachmentLimits[key] };
+    if (this._attachmentLimits.free) return { ...this._attachmentLimits.free };
+    const firstKey = Object.keys(this._attachmentLimits)[0];
+    return firstKey ? { ...this._attachmentLimits[firstKey] } : null;
+  }
+
+  getMaxPdfPages(tier = 'free', fallback = 15) {
+    const limits = this.getAttachmentLimits(tier);
+    const pages = Number(limits?.files?.maxPagesPerFile);
+    return Number.isFinite(pages) && pages > 0 ? Math.trunc(pages) : fallback;
+  }
+
+  isNativeSummarizeUnsupported(modelId) {
+    const key = String(modelId || '').trim();
+    if (!key) return false;
+    const entry = this._summarizeUnsupported[key];
+    if (!entry) return false;
+    const at = Number(entry.at || 0);
+    if (at > 0 && Date.now() - at >= SUMMARIZE_UNSUPPORTED_TTL_MS) {
+      delete this._summarizeUnsupported[key];
+      this._persistSummarizeUnsupported();
+      return false;
+    }
+    return true;
+  }
+
+  markNativeSummarizeUnsupported(modelId, reason = 'ERR_MODEL_UNAVAILABLE') {
+    const key = String(modelId || '').trim();
+    if (!key) return;
+    this._summarizeUnsupported[key] = { at: Date.now(), reason: String(reason || 'ERR_MODEL_UNAVAILABLE') };
+    this._persistSummarizeUnsupported();
+  }
+
+  markNativeSummarizeSupported(modelId) {
+    const key = String(modelId || '').trim();
+    if (!key || !this._summarizeUnsupported[key]) return;
+    delete this._summarizeUnsupported[key];
+    this._persistSummarizeUnsupported();
+  }
+
+  clearSummarizeUnsupported() {
+    if (Object.keys(this._summarizeUnsupported).length === 0) return;
+    this._summarizeUnsupported = {};
+    this._persistSummarizeUnsupported();
+  }
+}
+
+export function createModelCatalogStore(options = {}) {
+  return new ModelCatalogStore(options);
+}
+
+export default {
+  DEFAULT_CONTEXT_WINDOW_CHARS,
+  DEFAULT_MAX_INPUT_CHARS,
+  DEFAULT_INPUT_CHAR_LIMIT,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  DEFAULT_CATALOG_TTL_MS,
+  LAZY_RETRY_COOLDOWN_MS,
+  SUMMARIZE_UNSUPPORTED_TTL_MS,
+  PROVIDER_DISPLAY_NAMES,
+  normalizeUpstreamModel,
+  normalizeAttachmentLimits,
+  normalizeUpstreamModelsPayload,
+  getAllowedReasoningEfforts,
+  ModelCatalogStore,
+  createModelCatalogStore
+};

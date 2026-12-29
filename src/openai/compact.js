@@ -11,8 +11,8 @@ import { OpenAIError } from './errors.js';
 import { formatToolCallsForHistory, formatToolResult } from './tool-protocol.js';
 import { createContextPdf } from './context-pdf.js';
 import { hashConversationPrefix, pdfScopeKey, stableAutoSessionKey } from './context-spill.js';
+import { resolveEffectiveTier, resolvePdfMaxPages } from './models.js';
 import {
-  COMPACTION_MODELS as DUCK_COMPACTION_MODELS,
   countPairs as duckCountPairs,
   getActivationTargetPairCount as duckGetActivationTargetPairCount,
   isCompactionSupported as duckIsCompactionSupported,
@@ -44,32 +44,25 @@ export function getCompactConfig(config) {
 }
 
 /* ------------------------------------------------------------------ */
-/* v2.12 duck.ai trigger semantics (model whitelist + pair counts)     */
+/* v2.72 dynamic duck.ai compaction semantics (self-learning + pair)   */
 /* ------------------------------------------------------------------ */
 
-/** Models for which duck.ai auto-compacts (source: duck compact.js, v2.12). */
-export const COMPACTION_SUPPORTED_MODELS = Object.freeze([
-  ...(Array.isArray(DUCK_COMPACTION_MODELS) && DUCK_COMPACTION_MODELS.length
-    ? DUCK_COMPACTION_MODELS
-    : [
-        'claude-haiku-4-5',
-        'claude-haiku-5-5',
-        'claude-sonnet-4-6',
-        'claude-sonnet-5-5',
-        'claude-opus-4-8',
-        'claude-opus-5-5',
-        'gpt-5.4-mini',
-        'gpt-5.6-terra',
-        'gpt-5.6-sol'
-      ])
-]);
-
-export function isCompactionSupportedModel(model) {
+export function isCompactionSupportedModel(model, options = {}) {
   const id = typeof model === 'string' ? model : model?.id || model?.model || '';
+  const modelEntry = typeof model === 'object' && model ? model : options.modelEntry || null;
+  const modelCatalog = options.modelCatalog || null;
+  if (modelEntry && modelEntry.compactionSupported === false) return false;
   try {
-    return duckIsCompactionSupported(id) === true;
+    return (
+      duckIsCompactionSupported(id, {
+        modelEntry,
+        modelCatalog,
+        client: options.client || null,
+        internalTier: options.internalTier === true
+      }) === true
+    );
   } catch {
-    return COMPACTION_SUPPORTED_MODELS.includes(String(id));
+    return true;
   }
 }
 
@@ -101,10 +94,11 @@ export function countPairs(messages) {
  * Rules (v2.12): whitelist models only; activation target when provided;
  * otherwise 4 new pairs fallback; chars are a large safety fallback only.
  */
-export function evaluateCompactionTrigger({ config, messages, summary = null, model = null } = {}) {
+export function evaluateCompactionTrigger({ config, messages, summary = null, model = null, modelCatalog = null, client = null } = {}) {
   const cfg = getCompactConfig(config);
   const modelId = typeof model === 'string' ? model : model?.id || model?.model || null;
-  const supported = isCompactionSupportedModel(modelId || model);
+  const modelEntry = typeof model === 'object' && model ? model : null;
+  const supported = isCompactionSupportedModel(modelId || model, { modelEntry, modelCatalog, client });
   // v2.71：调用方必须传“尚未被 summary 覆盖的热区”。这里不能再拿全历史减
   // coveredPairCount —— 覆盖单位是消息，合并/重试/失败消息都会让 pair 数失真，
   // 累计压缩后还可能每轮重复触发摘要。
@@ -121,6 +115,9 @@ export function evaluateCompactionTrigger({ config, messages, summary = null, mo
         coveredPairCount: 0,
         activationTargetPairCount: activationTargetPairCount > 0 ? activationTargetPairCount : null,
         allowPairFallback: true,
+        modelEntry,
+        modelCatalog,
+        client,
         messageCount: Array.isArray(messages) ? messages.length : 0
       }) === true;
   } catch {
@@ -423,6 +420,7 @@ export async function summarizeConversation(ctx, params = {}) {
       code: 'nothing_to_compact'
     });
   }
+  const maxPdfPages = resolvePdfMaxPages(ctx?.config, ctx, resolveEffectiveTier(ctx));
   const request = {
     // v2.71：保留图片，含图历史不能降级成纯文本摘要（原生 /summarize 看不到图片）。
     messages: history.map((message) => ({
@@ -431,6 +429,7 @@ export async function summarizeConversation(ctx, params = {}) {
       ...(Array.isArray(message.images) && message.images.length ? { images: message.images } : {})
     })),
     model: model || undefined,
+    modelCatalog: ctx?.modelCatalog || ctx?.duck?.modelCatalog || null,
     maxSummaryChars,
     systemPrompt: systemPrompt || undefined,
     previousSummary: previousSummary || undefined,
@@ -438,7 +437,7 @@ export async function summarizeConversation(ctx, params = {}) {
     renderHistoryPdf: async ({ messages: pdfMessages, imageCount }) => {
       const pdf = await createContextPdf({
         messages: pdfMessages,
-        maxPages: 15,
+        maxPages: maxPdfPages,
         title: 'DuckAI compaction summary',
         strictImages: true
       });
@@ -514,7 +513,7 @@ export async function summarizeConversation(ctx, params = {}) {
       });
     }
     if (error?.code === 'context_pdf_capacity_exceeded') {
-      throw new OpenAIError('图片摘要需要把完整历史与图片放进一个 PDF，但超过 15 页上限', {
+      throw new OpenAIError(`图片摘要需要把完整历史与图片放进一个 PDF，但超过 ${maxPdfPages} 页上限`, {
         status: 413,
         type: 'invalid_request_error',
         code: 'summary_pdf_capacity_exceeded',

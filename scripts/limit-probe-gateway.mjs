@@ -30,15 +30,6 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
 
-const FREE_MODELS = [
-  'gpt-6-luna',
-  'gpt-5.4-mini',
-  'claude-haiku-4-5',
-  'mistral-small-2603',
-  'tinfoil/gpt-oss-120b',
-  'tinfoil/gemma4-31b'
-];
-const PAID_MODELS = ['gpt-5.6-terra', 'gpt-5.6-sol', 'claude-sonnet-5-5', 'claude-opus-5-5'];
 const DEFAULT_INPUT_STEPS = [16000, 16100, 20000];
 const CHARS_PER_TOKEN_ESTIMATE = 3;
 
@@ -48,7 +39,8 @@ function parseArgs(argv) {
   const options = {
     baseUrl: (process.env.BASE_URL || 'http://127.0.0.1:8787').replace(/\/+$/, ''),
     adminToken: process.env.DUCKAI_CPA_ADMIN_TOKEN || process.env.ADMIN_TOKEN || '',
-    models: ['gpt-6-luna'],
+    models: null,
+    modelPreset: 'default',
     filler: 'zh',
     intervalMs: 8000,
     maxTurns: 12,
@@ -79,15 +71,16 @@ function parseArgs(argv) {
         break;
       case arg === '--models' || arg.startsWith('--models='): {
         const raw = String(takeValue() || '');
-        options.models =
-          raw === 'all-free'
-            ? [...FREE_MODELS]
-            : raw === 'all'
-              ? [...FREE_MODELS, ...PAID_MODELS]
-              : raw
-                  .split(',')
-                  .map((value) => value.trim())
-                  .filter(Boolean);
+        if (raw === 'all-free' || raw === 'all') {
+          options.models = null;
+          options.modelPreset = raw;
+        } else {
+          options.models = raw
+            .split(',')
+            .map((value) => value.trim())
+            .filter(Boolean);
+          options.modelPreset = 'explicit';
+        }
         break;
       }
       case arg === '--interval' || arg.startsWith('--interval='):
@@ -129,8 +122,32 @@ function parseArgs(argv) {
   if (!options.adminToken) {
     throw new UsageError('需要 admin token：--admin-token <token> 或 DUCKAI_CPA_ADMIN_TOKEN');
   }
-  if (!options.models.length) throw new UsageError('--models 不能为空');
+  if (options.modelPreset === 'explicit' && (!options.models || !options.models.length)) {
+    throw new UsageError('--models 不能为空');
+  }
   return options;
+}
+
+async function resolveGatewayModels(options) {
+  if (Array.isArray(options.models) && options.models.length > 0) return options.models;
+  const { status, json } = await jsonFetch(options, '/admin/api/models');
+  if (status !== 200 || !Array.isArray(json?.items)) {
+    throw new UsageError(`无法从 /admin/api/models 读取动态模型列表（HTTP ${status}）`);
+  }
+  const canonical = json.items.filter((item) => item && item.id && !item.alias_of);
+  if (options.modelPreset === 'all') {
+    const all = canonical.map((item) => item.id);
+    if (!all.length) throw new UsageError('/admin/api/models 返回空列表');
+    return all;
+  }
+  if (options.modelPreset === 'all-free') {
+    const free = canonical.filter((item) => item.paid === false).map((item) => item.id);
+    if (!free.length) throw new UsageError('/admin/api/models 无免费模型');
+    return free;
+  }
+  const picked = json.default || canonical.find((item) => item.id === json.default)?.id || canonical.find((item) => item.paid === false)?.id || canonical[0]?.id;
+  if (!picked) throw new UsageError('/admin/api/models 未返回可用默认模型');
+  return [picked];
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -359,6 +376,7 @@ async function main() {
   if (health.status !== 200) {
     throw new UsageError(`网关不可达（${options.baseUrl}/healthz → ${health.status}）`);
   }
+  options.models = await resolveGatewayModels(options);
   console.log(
     `gateway probe · ${options.baseUrl} · models=${options.models.join(',')} · interval=${options.intervalMs}ms · maxTurns=${options.maxTurns}`
   );

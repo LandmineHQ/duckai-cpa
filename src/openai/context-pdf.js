@@ -17,6 +17,7 @@ const FONT_SIZE = 5;
 const LINE_HEIGHT = 6;
 const LINES_PER_PAGE = 128;
 const MAX_PAGES_DEFAULT = 15;
+const MAX_PAGES_UPPER_BOUND = 100;
 const TOOLS_PDF_MAX_PAGES_DEFAULT = 4;
 // v2.66：工具 PDF 渲染器版本；模板变化时必须递增，使旧缓存失效。
 const TOOLS_PDF_RENDERER_VERSION = 'tools-pdf-v3';
@@ -173,6 +174,9 @@ export async function createContextPdf({
   images = null,
   strictImages = false
 } = {}) {
+  const effectiveMaxPages = Number.isFinite(Number(maxPages))
+    ? Math.max(1, Math.min(MAX_PAGES_UPPER_BOUND, Math.trunc(Number(maxPages))))
+    : MAX_PAGES_DEFAULT;
   const fontInfo = readFont();
   const lines = transcriptLines(messages);
   const allText = lines.join('\n');
@@ -203,10 +207,10 @@ export async function createContextPdf({
   let pageCount = 0;
   let linesOnPage = 0;
   const addPage = () => {
-    if (pageCount >= maxPages) {
-      throw new PdfCapacityError(`context PDF exceeds max pages (${maxPages})`, {
+    if (pageCount >= effectiveMaxPages) {
+      throw new PdfCapacityError(`context PDF exceeds max pages (${effectiveMaxPages})`, {
         pages: pageCount + 1,
-        maxPages,
+        maxPages: effectiveMaxPages,
         textChars: allText.length,
         imageCount: imageList.length
       });
@@ -321,7 +325,7 @@ export async function createContextPdf({
 /** v2.50 / v3：独立的 client tools 说明 PDF（支持多页 + SHA1 LRU 缓存 + CJK 检查）。 */
 export async function createToolsPdf({ toolProtocol = '', toolNames = [], maxPages = TOOLS_PDF_MAX_PAGES_DEFAULT } = {}) {
   const effectiveMaxPages = Number.isFinite(Number(maxPages))
-    ? Math.max(1, Math.min(MAX_PAGES_DEFAULT, Math.trunc(Number(maxPages))))
+    ? Math.max(1, Math.min(MAX_PAGES_UPPER_BOUND, Math.trunc(Number(maxPages))))
     : TOOLS_PDF_MAX_PAGES_DEFAULT;
   const doc = await PDFDocument.create();
   doc.setTitle('DuckAI client tools');

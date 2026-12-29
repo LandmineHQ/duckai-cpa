@@ -73,7 +73,7 @@ const EXPECTED_CHECKS = [
   ['b', 'GET /admin/ 200 且 HTML 引用 /admin/assets/'],
   ['c', 'HTML 引用的静态资源全部 200 且 content-type 合理'],
   ['d', 'GET /admin/api/overview?token=… 200 且含 service.version'],
-  ['e', 'GET /v1/models（Bearer API Key）200 且 data 非空'],
+  ['e', 'GET /v1/models（Bearer API Key）200 且返回合法列表'],
   ['f', '数据目录存在 config.json 与 duckai.db'],
   ['g', '重启后 adminToken 一致且 /admin/ 仍 200'],
   ['h', '附加：重启后默认 API Key 仍可用']
@@ -993,10 +993,19 @@ async function main() {
         `/v1/models 期望 200，实际 ${response.status}（${truncate(response.body)}）`
       );
       const json = parseJson(response.body);
-      assert(json && Array.isArray(json.data), '/v1/models 响应缺少 data 数组');
-      assert(json.data.length > 0, '/v1/models 的 data 数组为空');
-      const sample = json.data.slice(0, 3).map((model) => model.id).join(', ');
-      return `models=${json.data.length}（${sample}${json.data.length > 3 ? ', …' : ''}）`;
+      assert(json && json.object === 'list', '/v1/models 响应 object 必须为 list');
+      assert(Array.isArray(json.data), '/v1/models 响应缺少 data 数组');
+      const source = json.catalog_source;
+      assert(
+        ['upstream', 'cache', 'empty'].includes(source),
+        `/v1/models catalog_source 非法：${source}`
+      );
+      if (source !== 'empty') {
+        assert(json.data.length > 0, `/v1/models catalog_source=${source} 但 data 数组为空`);
+        const sample = json.data.slice(0, 3).map((model) => model.id).join(', ');
+        return `models=${json.data.length}（catalog_source=${source}；${sample}${json.data.length > 3 ? ', …' : ''}）`;
+      }
+      return 'models=0（离线空目录，catalog_source=empty，属正常）';
     });
 
     await runCheck(state, 'f', EXPECTED_CHECKS[5][1], async () => {
@@ -1077,8 +1086,17 @@ async function main() {
         `重启后 /v1/models 期望 200，实际 ${response.status}（${truncate(response.body)}）`
       );
       const json = parseJson(response.body);
-      assert(json && Array.isArray(json.data) && json.data.length > 0, '重启后 /v1/models 的 data 数组为空');
-      return `models=${json.data.length}（默认 API Key 已持久化）`;
+      assert(json && json.object === 'list', '重启后 /v1/models 响应 object 必须为 list');
+      assert(Array.isArray(json.data), '重启后 /v1/models 响应缺少 data 数组');
+      const source = json.catalog_source;
+      assert(
+        ['upstream', 'cache', 'empty'].includes(source),
+        `重启后 /v1/models catalog_source 非法：${source}`
+      );
+      if (source !== 'empty') {
+        assert(json.data.length > 0, `重启后 /v1/models catalog_source=${source} 但 data 数组为空`);
+      }
+      return `models=${json.data.length}, catalog_source=${source}（默认 API Key 已持久化）`;
     });
   } catch (error) {
     state.fatalError = error;

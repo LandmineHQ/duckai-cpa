@@ -294,7 +294,7 @@ export function createSessionsStore(options = {}) {
   }
 
   function defaultModel() {
-    return asString(config?.duck?.defaultModel, 'gpt-6-luna') || 'gpt-6-luna';
+    return asString(config?.duck?.defaultModel, '') || '';
   }
 
   const store = {

@@ -101,7 +101,7 @@ export function ImagesPage() {
   const [style, setStyle] = useState('auto');
   const [aspectRatio, setAspectRatio] = useState('auto');
   const [mood, setMood] = useState('none');
-  const [model, setModel] = useState('gpt-6-luna');
+  const [model, setModel] = useState('');
   const [negativePrompt, setNegativePrompt] = useState('');
   const [customStyle, setCustomStyle] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);

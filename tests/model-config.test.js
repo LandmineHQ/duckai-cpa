@@ -22,8 +22,8 @@ test('GET /admin/api/models/config：返回每个模型的默认值/覆盖/生�
     assert.equal(luna.defaults.context_window_chars, 20000);
     assert.equal(luna.defaults.max_input_chars, 19500);
     assert.equal(luna.defaults.max_output_tokens, 4096);
-    assert.equal(luna.compaction_supported, false);
-    assert.equal(luna.session_limit_behavior, 'new_chat');
+    assert.equal(luna.compaction_supported, true);
+    assert.equal(luna.session_limit_behavior, 'summarize_and_continue');
     assert.equal(luna.override, null);
     assert.equal(luna.effective.context_window_chars, 20000);
     const mini = res.json.items.find((item) => item.id === 'gpt-5.4-mini');
@@ -199,12 +199,12 @@ test('PUT /admin/api/models/config：不支持的工具/未知模型/非布尔 �
   });
 });
 
-test('POST /admin/api/models/refresh：返回静态目录来源与上游能力快照', async () => {
+test('POST /admin/api/models/refresh：返回动态目录来源与上游能力快照', async () => {
   await withServer({}, async ({ baseUrl }) => {
     const res = await adminRequest(baseUrl, '/models/refresh', { method: 'POST' });
     assert.equal(res.status, 200, res.text);
-    assert.equal(res.json.catalogSource, 'static');
-    assert.match(String(res.json.catalogNote || ''), /静态|static/);
+    assert.equal(res.json.catalogSource, 'upstream');
+    assert.match(String(res.json.catalogNote || ''), /上游|动态|upstream|\/duckchat\/v1\/models/i);
     assert.ok(res.json.modelCount >= 10);
     assert.equal(typeof res.json.probedAt, 'number');
     assert.equal(res.json.ok, true);

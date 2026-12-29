@@ -12,9 +12,10 @@
 | 端点 | 方法 | 用途/关键字段 | 网关状态 |
 | --- | --- | --- | --- |
 | `/duckchat/v1/status` | GET | 挑战/能力探测；请求头 `x-vqd-accept:1`、`x-vqd-hash-1:initial`、`x-fe-version`、`x-fe-signals`；响应头回传 `x-vqd-hash-1` 挑战 JS；也返回 feature/limit 信息 | ✅ ChallengeManager（滚动挑战、能力探测） |
+| `/duckchat/v1/models` | GET | 官方动态模型目录：`models[]`（`accessTier`/`supportedTools`/`supportedReasoningEffort`/`reasoningEffortAccess`/`supportsImageUpload`/`supportedFileTypes`）、`attachmentLimits`（按 `free`/`plus`/`pro` 分档）、`newChatDefault`；无 VQD 挑战，带 `etag` + `cache-control: private, max-age=900` | ✅ v2.72 `DuckClient.fetchModels` + `ModelCatalogStore`（SQLite 持久化 + TTL/ETag 刷新） |
 | `/duckchat/v1/chat` | POST SSE | 对话主端点；body `{model,messages,reasoningEffort,canUseTools,metadata.toolChoice,canShowGreeting,durableStream?}`；响应 `text/event-stream`，逐 data 帧 | ✅ DuckClient.chat（文本/推理/搜索/图片/工具事件归一化） |
-| `/duckchat/v1/capabilities` | GET | 启动时拉取模型/能力/features/limits（含 `activationTargetPairCount` 等运行时字段） | 🟡 仅 `fetchCapabilitiesWithHeaders` 取挑战头/能力；未把 capabilities 用于模型目录或压缩触发 |
-| `/duckchat/v1/summarize` | POST JSON | 原生摘要；body `{model,previousSummary:{text,version}|null,targetPairCount,newMessages:[{role:'user'\|'assistant',text,parts?}]}`；响应 `{summary:{text,version?},coveredPairCount?,fixedCostWindowUsage?}` | ✅ `DuckClient.summarizeNative`（真实 gpt-5.4-mini 200；gpt-6-luna 404 白名单） |
+| `/duckchat/v1/capabilities` | GET | 启动时拉取运行时能力/features/flags | 🟡 `fetchCapabilitiesWithHeaders` 取挑战头/能力；模型目录已独立由 `/duckchat/v1/models` 驱动 |
+| `/duckchat/v1/summarize` | POST JSON | 原生摘要；body `{model,previousSummary:{text,version}|null,targetPairCount,newMessages:[{role:'user'\|'assistant',text,parts?}]}`；响应 `{summary:{text,version?},coveredPairCount?,fixedCostWindowUsage?}` | ✅ `DuckClient.summarizeNative`（v2.72 去硬编码白名单：纯文本乐观尝试，404/`ERR_MODEL_UNAVAILABLE` 自动回退 chat 并持久化自学习） |
 | `/duckchat/v1/summarize/compact` | POST JSON | 主动 compact 端点（bundle 仅有常量/导出函数 `sY`，未找到调用点与 payload 证据） | ❌ 未实现（待证据） |
 | `/duckchat/v1/usage` | GET | 用量窗口（`six_hours`/`day`/`iso_week`/`month`）、`fixedCostWindowUsage` | ❌ 未接入（网关只从 chat DONE 标记拿 usage windows） |
 | `/duckchat/v1/campaigns` | GET | Bonus/限时额度活动（campaignName/multiplier） | ❌ 未实现 |
@@ -138,7 +139,7 @@
 
 1. **压缩闭环**（）：`activationTargetPairCount` 从 capabilities 读取；`SUMMARY_REFRESH_HINT` 自动触发一次
    `/summarize`；`SUMMARY_INVALID` 失效重算；`initialContext` + `slice(2*coveredPairCount)` 发送；Chat Summary 展示/编辑。
-2. **模型目录补全**：白名单中 `claude-haiku-5-5/claude-sonnet-4-6/claude-opus-4-8` 不在网关目录（若用户 tier 可用需补）。
+2. **模型目录补全（v2.72 已实现）**：改为消费官方 `GET /duckchat/v1/models`，不再依赖静态表。
 3. **`/summarize/compact`**：找到调用点/payload 后实现主动 compact。
 4. **上传/多模态**：`/files` + PDF/图片输入；对应 OpenAI `input_image`/file 映射。
 5. **语音**：`/dictation`（语音输入）与 voice-mode（实时语音）——属于大功能，需评估。

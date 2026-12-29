@@ -55,9 +55,9 @@ test('GET /v1/models: OpenAI list 结构、默认模型、duck- 前缀与别名'
     assert.equal(luna.max_input_chars, 19500);
     assert.equal(luna.input_char_limit, 16000);
     assert.equal(typeof luna.context_window, 'number');
-    assert.equal(luna.compaction_supported, false);
-    assert.equal(luna.session_limit_behavior, 'new_chat', 'gpt-6-luna 不自动压缩 → 会话上限只能新开会话');
-    assert.equal(luna.compaction_trigger, null);
+    assert.equal(luna.compaction_supported, true);
+    assert.equal(luna.session_limit_behavior, 'summarize_and_continue', 'v2.72 默认乐观支持自动压缩，自学习失败后回退 new_chat');
+    assert.equal(luna.compaction_trigger, 'tokens');
     assert.equal(luna.compaction_threshold_tokens, null);
     assert.equal(typeof luna.max_output_tokens, 'number');
     assert.equal(luna.max_output_tokens_estimated, true);

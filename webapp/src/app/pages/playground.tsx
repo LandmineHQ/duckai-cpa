@@ -362,7 +362,7 @@ export function PlaygroundPage() {
   const [retryingBySession, setRetryingBySession] = useState<Record<string, string | null>>({});
   const [input, setInput] = useState('');
   const [pendingImages, setPendingImages] = useState<string[]>([]);
-  const [model, setModel] = useState('gpt-6-luna');
+  const [model, setModel] = useState('');
   const [reasoning, setReasoning] = useState('none');
   const [webSearch, setWebSearch] = useState(false);
   const [imageGeneration, setImageGeneration] = useState(false);
@@ -644,7 +644,7 @@ export function PlaygroundPage() {
     if (models.length === 0) return;
     const info = models.find((item) => item.id === model);
     if (!info || isModelLocked(info, allowPaidModels)) {
-      const fallback = freeModels[0]?.id ?? models[0].id;
+      const fallback = models.find((item) => !item.paid && item.default)?.id ?? freeModels[0]?.id ?? models[0]?.id;
       if (fallback && fallback !== model) setModel(fallback);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -713,7 +713,7 @@ export function PlaygroundPage() {
           );
         }
         if (session) {
-          setModel(session.model || 'gpt-6-luna');
+          setModel(session.model || models.find((item) => item.default)?.id || models[0]?.id || '');
           setReasoning(session.reasoningEffort || 'none');
           setWebSearch(Boolean(session.webSearch));
           setImageGeneration(Boolean(session.imageGeneration));
@@ -773,7 +773,7 @@ export function PlaygroundPage() {
   );
 
   const createSession = useCallback(async (): Promise<string | null> => {
-    const fallbackModel = freeModels[0]?.id ?? models[0]?.id ?? 'gpt-6-luna';
+    const fallbackModel = models.find((item) => !item.paid && item.default)?.id ?? freeModels[0]?.id ?? models[0]?.id ?? '';
     const effectiveModel = currentLocked ? fallbackModel : model || fallbackModel;
     try {
       const response = await apiPost<{ session: SessionSummary }>('/test/sessions', {

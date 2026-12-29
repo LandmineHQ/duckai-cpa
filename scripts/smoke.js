@@ -254,12 +254,30 @@ function snippet(text, max = 60) {
 /* Checks                                                             */
 /* ------------------------------------------------------------------ */
 
-const MODEL = 'gpt-6-luna';
 const ADMIN_HEADER = (token) => ({ authorization: `Bearer ${token}` });
 
 function buildChecks(options, client) {
   const upstream = !options.noUpstream;
   const adminToken = options.adminToken;
+  let resolvedModel = null;
+
+  async function resolveTargetModel() {
+    if (resolvedModel) return resolvedModel;
+    const res = await client.request('/v1/models');
+    assert(res.status === 200, `HTTP ${res.status}: ${snippet(res.text)}`);
+    const models = Array.isArray(res.json?.data) ? res.json.data : [];
+    assert(models.length > 0, '模型列表为空');
+    const defaultId = res.json?.default_model || null;
+    const canonical = models.filter((model) => !model.alias_of);
+    const target =
+      (defaultId && canonical.find((model) => model.id === defaultId)) ||
+      canonical.find((model) => model.paid === false && Array.isArray(model.tools) && model.tools.includes('image_generation')) ||
+      canonical.find((model) => model.paid === false) ||
+      canonical[0] ||
+      models[0];
+    resolvedModel = target.id;
+    return resolvedModel;
+  }
 
   return [
     {
@@ -285,33 +303,42 @@ function buildChecks(options, client) {
         const res = await client.request('/v1/models');
         assert(res.status === 200, `HTTP ${res.status}: ${snippet(res.text)}`);
         assert(res.json?.object === 'list', 'object 必须为 list');
-        assert(Array.isArray(res.json.data) && res.json.data.length >= 5, '模型列表为空');
-        const luna = res.json.data.find((model) => model.id === MODEL);
-        assert(luna, `缺少默认模型 ${MODEL}`);
-        assert(luna.object === 'model', '模型条目 object 必须为 model');
-        assert(typeof luna.owned_by === 'string', '模型条目缺少 owned_by');
+        assert(Array.isArray(res.json.data) && res.json.data.length >= 1, '模型列表为空');
+        assert(['upstream', 'cache'].includes(res.json.catalog_source), `动态目录来源异常: ${res.json.catalog_source}`);
+        const defaultId = res.json.default_model || null;
+        const target =
+          (defaultId && res.json.data.find((model) => model.id === defaultId && !model.alias_of)) ||
+          res.json.data.find((model) => model.paid === false && !model.alias_of) ||
+          res.json.data.find((model) => !model.alias_of) ||
+          res.json.data[0];
+        assert(target, '缺少可选默认模型');
+        resolvedModel = target.id;
+        assert(target.object === 'model', '模型条目 object 必须为 model');
+        assert(typeof target.owned_by === 'string', '模型条目缺少 owned_by');
         // v2：免费/付费元数据
-        assert(typeof luna.paid === 'boolean', '模型条目缺少 paid');
-        assert(luna.paid === false, '默认模型应为免费模型');
-        assert(typeof luna.available === 'boolean', '模型条目缺少 available');
-        assert(Array.isArray(luna.supported_reasoning_efforts), '模型条目缺少 supported_reasoning_efforts');
-        assert(Array.isArray(luna.tools), '模型条目缺少 tools');
-        assert(typeof luna.display_name === 'string', '模型条目缺少 display_name');
+        assert(typeof target.paid === 'boolean', '模型条目缺少 paid');
+        assert(target.paid === false, '默认模型应为免费模型');
+        assert(typeof target.available === 'boolean', '模型条目缺少 available');
+        assert(Array.isArray(target.supported_reasoning_efforts), '模型条目缺少 supported_reasoning_efforts');
+        assert(Array.isArray(target.tools), '模型条目缺少 tools');
+        assert(typeof target.display_name === 'string', '模型条目缺少 display_name');
 
-        const paidModel = res.json.data.find((model) => model.paid === true);
-        assert(paidModel, '缺少付费模型元数据（paid:true）');
-        assert(paidModel.available === false, '默认付费模型应 available:false');
-        assert(paidModel.requires_subscription === true, '付费模型应 requires_subscription:true');
-        return `${res.json.data.length} models, default=${res.json.default_model || '(n/a)'}, paid=${paidModel.id}`;
+        const paidModel = res.json.data.find((model) => model.paid === true && !model.alias_of);
+        if (paidModel) {
+          assert(paidModel.available === false, '默认付费模型应 available:false');
+          assert(paidModel.requires_subscription === true, '付费模型应 requires_subscription:true');
+        }
+        return `${res.json.data.length} models, catalog=${res.json.catalog_source}, default=${defaultId || target.id}, paid=${paidModel?.id || '(none)'}`;
       }
     },
     {
       name: 'v1/models/:id',
       upstream: false,
       async run() {
-        const res = await client.request(`/v1/models/${encodeURIComponent(MODEL)}`);
+        const targetModel = await resolveTargetModel();
+        const res = await client.request(`/v1/models/${encodeURIComponent(targetModel)}`);
         assert(res.status === 200, `HTTP ${res.status}`);
-        assert(res.json?.id === MODEL, '单个模型 id 不一致');
+        assert(res.json?.id === targetModel, '单个模型 id 不一致');
         assert(res.json.object === 'model', '单个模型 object 必须为 model');
         return `id=${res.json.id}`;
       }
@@ -320,9 +347,10 @@ function buildChecks(options, client) {
       name: 'chat 非流式',
       upstream: true,
       async run() {
+        const targetModel = await resolveTargetModel();
         const res = await client.request('/v1/chat/completions', {
           method: 'POST',
-          body: { model: MODEL, messages: [{ role: 'user', content: '用半句话介绍你自己。' }] },
+          body: { model: targetModel, messages: [{ role: 'user', content: '用半句话介绍你自己。' }] },
           timeoutMs: options.timeoutMs
         });
         assert(res.status === 200, `HTTP ${res.status}: ${snippet(res.text, 200)}`);
@@ -339,8 +367,9 @@ function buildChecks(options, client) {
       name: 'chat 流式',
       upstream: true,
       async run() {
+        const targetModel = await resolveTargetModel();
         const { response, events } = await client.postSSE('/v1/chat/completions', {
-          model: MODEL,
+          model: targetModel,
           stream: true,
           messages: [{ role: 'user', content: '用一句话说明天空为什么是蓝色。' }]
         });
@@ -363,8 +392,9 @@ function buildChecks(options, client) {
       name: 'responses 流式',
       upstream: true,
       async run() {
+        const targetModel = await resolveTargetModel();
         const { response, events } = await client.postSSE('/v1/responses', {
-          model: MODEL,
+          model: targetModel,
           input: '用一句话说明地球为什么是圆的。',
           stream: true
         });
@@ -391,9 +421,10 @@ function buildChecks(options, client) {
       name: 'images b64',
       upstream: true,
       async run() {
+        const targetModel = await resolveTargetModel();
         const res = await client.request('/v1/images/generations', {
           method: 'POST',
-          body: { model: MODEL, prompt: '一只戴着墨镜的卡通鸭子，扁平插画风格', n: 1, response_format: 'b64_json' },
+          body: { model: targetModel, prompt: '一只戴着墨镜的卡通鸭子，扁平插画风格', n: 1, response_format: 'b64_json' },
           timeoutMs: Math.max(options.timeoutMs, 180000)
         });
         assert(res.status === 200, `HTTP ${res.status}: ${snippet(res.text, 200)}`);
@@ -413,10 +444,11 @@ function buildChecks(options, client) {
             name: '联网搜索 annotations',
             upstream: true,
             async run() {
+              const targetModel = await resolveTargetModel();
               const res = await client.request('/v1/chat/completions', {
                 method: 'POST',
                 body: {
-                  model: MODEL,
+                  model: targetModel,
                   messages: [{ role: 'user', content: '2026 年 11 月 1 日纽约今天的天气如何？请给出摄氏度。' }],
                   web_search: true
                 },

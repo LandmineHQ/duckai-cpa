@@ -91,8 +91,9 @@ function medium(round) {
 /* 1) 自动压缩：模型白名单 + pair/字符触发                              */
 /* ------------------------------------------------------------------ */
 
-test('gpt-6-luna 长会话不自动压缩（不支持白名单）：无 summarize、done.compacted、session.summary=null', async () => {
+test('自学习拉黑模型（gpt-6-luna 经 markNativeSummarizeUnsupported）长会话不自动压缩：无 summarize、done.compacted、session.summary=null', async () => {
   await withServer({ config: serverConfig() }, async (env) => {
+    env.duck.modelCatalog.markNativeSummarizeUnsupported('gpt-6-luna', 'ERR_MODEL_UNAVAILABLE');
     const session = await createSession(env, 'gpt-6-luna');
     for (let round = 0; round < 6; round += 1) {
       const { status, events } = await sendMessage(env, session.id, `${medium(round + 1)}${LONG}`);
@@ -126,7 +127,7 @@ test('gpt-5.4-mini 无 activation：fallback pair>=4 才压缩（4 pairs 后触�
   });
 });
 
-test('字符兜底：支持模型 triggerChars 小值可触发（trigger=chars）；gpt-6-luna 同配置仍不压缩', async () => {
+test('字符兜底：支持模型 triggerChars 小值可触发（trigger=chars）；自学习拉黑模型同配置不压缩', async () => {
   await withServer({ config: serverConfig({ triggerChars: 1000 }) }, async (env) => {
     const supported = await createSession(env, 'gpt-5.4-mini');
     await sendMessage(env, supported.id, medium(1));
@@ -137,6 +138,7 @@ test('字符兜底：支持模型 triggerChars 小值可触发（trigger=chars�
     assert.equal(done.summary?.trigger, 'chars');
     assert.ok(env.duck.calls.summarize.length >= 1);
 
+    env.duck.modelCatalog.markNativeSummarizeUnsupported('gpt-6-luna', 'ERR_MODEL_UNAVAILABLE');
     const unsupported = await createSession(env, 'gpt-6-luna');
     await sendMessage(env, unsupported.id, medium(1));
     await sendMessage(env, unsupported.id, medium(2));
@@ -200,7 +202,7 @@ test('SUMMARY_INVALID：done.summaryInvalid + session.summaryInvalid=true', asyn
 test('conversation_limit_reached：v2.21 任意模型都不自动压缩，返回 409 + hint', async () => {
   await withServer({ config: serverConfig() }, async (env) => {
     const session = await createSession(env, 'gpt-6-luna');
-    for (let round = 0; round < 4; round += 1) {
+    for (let round = 0; round < 3; round += 1) {
       await sendMessage(env, session.id, medium(round + 1));
     }
     env.duck.enqueueChat({
@@ -288,21 +290,32 @@ test('summary PATCH/DELETE：编辑持久化/校验/清除恢复；未知会话 
 /* 5) 模型能力字段                                                     */
 /* ------------------------------------------------------------------ */
 
-test('模型能力：/v1/models 与 admin models 的 compaction_supported/activation_target_pair_count/input_char_limit 一致', async () => {
+test('模型能力：/v1/models 与 admin models 的 compaction_supported/activation_target_pair_count/input_char_limit 一致且随自学习动态更新', async () => {
   await withServer({}, async (env) => {
     const v1 = await fetch(`${env.baseUrl}/v1/models`, { headers: { authorization: `Bearer ${env.apiKey}` } });
     assert.equal(v1.status, 200);
     const v1Json = await v1.json();
     const luna = v1Json.data.find((model) => model.id === 'gpt-6-luna');
     const mini = v1Json.data.find((model) => model.id === 'gpt-5.4-mini');
-    assert.equal(luna.compaction_supported, false, 'gpt-6-luna 不支持自动压缩');
+    assert.equal(luna.compaction_supported, true, 'v2.72 默认乐观支持自动压缩');
     assert.equal(luna.activation_target_pair_count, 0);
     assert.equal(luna.input_char_limit, 16000);
     assert.equal(mini.compaction_supported, true, 'gpt-5.4-mini 支持自动压缩');
     assert.equal(mini.activation_target_pair_count, 0);
     assert.equal(mini.input_char_limit, 16000);
-    assert.equal(luna.capabilities.compactionSupported, false);
+    assert.equal(luna.capabilities.compactionSupported, true);
     assert.equal(mini.capabilities.compactionSupported, true);
+
+    // 自学习拉黑 gpt-6-luna 后，两处接口动态变为不支持（gpt-5.4-mini 保持 true）
+    env.duck.modelCatalog.markNativeSummarizeUnsupported('gpt-6-luna', 'ERR_MODEL_UNAVAILABLE');
+    const v1After = await fetch(`${env.baseUrl}/v1/models`, { headers: { authorization: `Bearer ${env.apiKey}` } });
+    assert.equal(v1After.status, 200);
+    const v1AfterJson = await v1After.json();
+    const lunaAfter = v1AfterJson.data.find((model) => model.id === 'gpt-6-luna');
+    const miniAfter = v1AfterJson.data.find((model) => model.id === 'gpt-5.4-mini');
+    assert.equal(lunaAfter.compaction_supported, false);
+    assert.equal(lunaAfter.capabilities.compactionSupported, false);
+    assert.equal(miniAfter.compaction_supported, true);
 
     const admin = await adminRequest(env.baseUrl, '/admin/api/models');
     const adminLuna = (admin.json.items || []).find((model) => model.id === 'gpt-6-luna');

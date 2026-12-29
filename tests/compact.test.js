@@ -8,6 +8,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import {
   buildSummaryPrompt,
@@ -20,7 +21,8 @@ import {
   MIN_SUMMARY_CHARS,
   MAX_SUMMARY_PROMPT_CHARS
 } from '../src/duck/compact.js';
-import { getModelCapabilities, getApiModelCatalog } from '../src/duck/models.js';
+import { createModelCatalogStore } from '../src/duck/models.js';
+import { getCatalog, getCatalogState, normalizeModelEntry } from '../src/openai/models.js';
 import { DuckError } from '../src/duck/index.js';
 
 const MESSAGES = [
@@ -350,14 +352,19 @@ test('含图历史：缺少 PDF 渲染器或渲染失败时明确报错，不降
 /* 模型上下文能力                                                       */
 /* ------------------------------------------------------------------ */
 
-test('getModelCapabilities：contextWindowChars/maxInputChars/maxOutputTokens/capabilities 齐全；别名与未知模型', () => {
-  const luna = getModelCapabilities('gpt-6-luna');
+test('normalizeModelEntry / catalog：contextWindowChars/maxInputChars/maxOutputTokens/capabilities 齐全；别名与未知模型', () => {
+  const catalog = createModelCatalogStore();
+  const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/upstream-models.json', import.meta.url), 'utf8'));
+  catalog.setSnapshot(fixture, { source: 'upstream', persist: false });
+  const ctx = { config: {}, modelCatalog: catalog };
+  const luna = normalizeModelEntry(catalog.findModel('gpt-6-luna'), { modelCatalog: catalog });
   assert.ok(luna);
-  assert.equal(luna.model, 'gpt-6-luna');
+  assert.equal(luna.id, 'gpt-6-luna');
   assert.equal(luna.tier, 'free');
   assert.equal(luna.paid, false);
   assert.equal(luna.contextWindowChars, 20000);
   assert.equal(luna.maxInputChars, 19500);
+  assert.equal(luna.inputCharLimit, 16000);
   assert.equal(luna.maxOutputTokens, 4096);
   assert.equal(typeof luna.maxOutputTokensEstimated, 'boolean');
   assert.deepEqual(luna.reasoningEfforts, ['none', 'low']);
@@ -365,16 +372,19 @@ test('getModelCapabilities：contextWindowChars/maxInputChars/maxOutputTokens/ca
   assert.equal(luna.capabilities.imageGeneration, true);
   assert.equal(luna.capabilities.contextWindowChars, 20000);
 
-  const alias = getModelCapabilities('gpt-6');
-  assert.ok(alias);
-  assert.equal(alias.model, 'gpt-6-luna', '别名应解析到同一模型');
+  const aliasTarget = catalog.findModel('gpt-6', { 'gpt-6': 'gpt-6-luna' });
+  assert.ok(aliasTarget);
+  assert.equal(aliasTarget.model, 'gpt-6-luna', '别名应解析到同一模型');
 
-  assert.equal(getModelCapabilities('no-such-model'), null);
+  assert.equal(catalog.findModel('no-such-model'), null);
 });
 
-test('getApiModelCatalog：每个模型带 context 字段与 capabilities；付费模型标记 paid', () => {
-  const catalog = getApiModelCatalog();
-  const items = Array.isArray(catalog) ? catalog : catalog.items || catalog.models || [];
+test('getCatalog / getCatalogState：每个模型带 context 字段与 capabilities；付费模型标记 paid', () => {
+  const catalog = createModelCatalogStore();
+  const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/upstream-models.json', import.meta.url), 'utf8'));
+  catalog.setSnapshot(fixture, { source: 'upstream', persist: false });
+  const ctx = { config: {}, modelCatalog: catalog };
+  const items = getCatalog(ctx);
   assert.ok(items.length > 0);
   for (const model of items) {
     assert.equal(typeof model.contextWindowChars, 'number');
@@ -388,6 +398,10 @@ test('getApiModelCatalog：每个模型带 context 字段与 capabilities；付�
   const paid = items.find((model) => model.paid === true);
   assert.ok(paid, '应存在付费模型且 paid=true');
   assert.ok(['plus', 'pro'].includes(paid.tier));
+  const state = getCatalogState(ctx);
+  assert.equal(state.source, 'upstream');
+  assert.equal(state.newChatDefault.modelId, 'gpt-6-luna');
+  assert.equal(state.attachmentLimits.free.files.maxPagesPerFile, 15);
 });
 
 /* ------------------------------------------------------------------ */
@@ -462,22 +476,37 @@ test('summarizeMessages：原生 418/429 不回退（chat 不调用，原样抛�
   }
 });
 
-test('summarizeMessages：不支持压缩的模型（gpt-6-luna）跳过原生，chat 回退并标记 compaction_unsupported_model', async () => {
+test('summarizeMessages（v2.72 自学习）：无内置白名单，原生返回 404 ERR_MODEL_UNAVAILABLE 后回退 chat 并记入 catalog', async () => {
   const calls = [];
+  const catalog = createModelCatalogStore();
   const client = {
     defaultModel: 'gpt-6-luna',
+    modelCatalog: catalog,
     async summarizeNative() {
       calls.push('native');
-      return { text: '不应调用原生', version: 1 };
+      throw new DuckError('model unavailable', {
+        status: 404,
+        type: 'ERR_MODEL_UNAVAILABLE',
+        code: 'ERR_MODEL_UNAVAILABLE',
+        transportStatus: 404,
+        retriable: false
+      });
     },
     async chat() {
       calls.push('chat');
       return { cleanContent: '- 回退摘要', model: 'gpt-6-luna', finishReason: 'stop' };
     }
   };
-  const result = await summarizeMessages(client, MESSAGES);
-  assert.deepEqual(calls, ['chat'], '不支持模型不应尝试原生');
-  assert.equal(result.native, false);
-  assert.equal(result.fallbackReason, 'compaction_unsupported_model');
-  assert.equal(result.text, '- 回退摘要');
+  const first = await summarizeMessages(client, MESSAGES);
+  assert.deepEqual(calls, ['native', 'chat'], '首次乐观尝试原生，遇 404 回退 chat');
+  assert.equal(first.native, false);
+  assert.equal(first.fallbackReason, 'ERR_MODEL_UNAVAILABLE');
+  assert.equal(first.text, '- 回退摘要');
+  assert.equal(catalog.isNativeSummarizeUnsupported('gpt-6-luna'), true, '自学习应拉黑原生 summarize');
+
+  // 第二次调用同一模型：跳过原生，直接走 chat
+  const second = await summarizeMessages(client, MESSAGES);
+  assert.deepEqual(calls, ['native', 'chat', 'chat'], '二次调用应跳过原生直接走 chat');
+  assert.equal(second.native, false);
+  assert.equal(second.fallbackReason, 'compaction_unsupported_model');
 });

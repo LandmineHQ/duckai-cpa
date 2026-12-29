@@ -202,7 +202,7 @@ export function ModelConfigPage() {
         const configResponse = await apiGet<{ config?: { duck?: Record<string, unknown> } }>('/config');
         const duck = configResponse?.config?.duck || {};
         const next = {
-          defaultModel: typeof duck.defaultModel === 'string' ? duck.defaultModel : 'gpt-6-luna',
+          defaultModel: typeof duck.defaultModel === 'string' ? duck.defaultModel : '',
           timeoutMs: String(duck.timeoutMs ?? 120000),
           allowPaidModels: duck.allowPaidModels === true
         };
@@ -282,7 +282,11 @@ export function ModelConfigPage() {
     setRuntimeSaveState('saving');
     try {
       await apiPut('/config', {
-        duck: { defaultModel: next.defaultModel, timeoutMs, allowPaidModels: next.allowPaidModels }
+        duck: {
+          defaultModel: next.defaultModel && next.defaultModel !== '__auto__' ? next.defaultModel : null,
+          timeoutMs,
+          allowPaidModels: next.allowPaidModels
+        }
       });
       runtimeSavedSignature.current = JSON.stringify(next);
       setRuntimeSaveState('saved');
@@ -357,6 +361,10 @@ export function ModelConfigPage() {
         ok: boolean;
         catalogSource: string;
         modelCount: number;
+        fetchedAt?: number | null;
+        defaultModel?: string | null;
+        newChatDefault?: { modelId: string; reasoningEffort?: string } | null;
+        attachmentLimits?: Record<string, { files?: { maxPagesPerFile?: number | null }; images?: { maxPerConversation?: number | null } }>;
         capabilities: unknown;
         upstreamVersion?: string | null;
         probedAt: number;
@@ -366,12 +374,19 @@ export function ModelConfigPage() {
         result?.capabilities && typeof result.capabilities === 'object'
           ? Object.keys((result.capabilities as Record<string, unknown>).assignments || {}).length
           : 0;
+      const sourceLabel: Record<string, string> = {
+        upstream: '上游实时 (/duckchat/v1/models)',
+        cache: 'SQLite 缓存',
+        empty: '未拉取'
+      };
       const time = new Date(result?.probedAt || Date.now()).toLocaleTimeString('zh-CN');
       setRefreshInfo(
-        `已刷新上游能力快照（${time}）· 模型目录：${result?.modelCount ?? '-'} 个（内置静态表）· flags ${flags} 个` +
+        `已刷新模型目录（${time}）· 来源：${sourceLabel[result?.catalogSource] || result?.catalogSource || '未知'} · 模型：${result?.modelCount ?? '-'} 个` +
+          (result?.defaultModel ? ` · 默认模型：${result.defaultModel}` : '') +
+          ` · flags ${flags} 个` +
           (result?.error ? ` · 上游探测失败：${result.error}` : '')
       );
-      toast.success('已刷新上游能力快照');
+      toast.success(result?.modelCount ? '已刷新上游模型列表' : '模型列表为空，请检查上游/代理连接');
       await load();
     } catch (err) {
       if ((err as ApiError)?.handled) return;
@@ -460,7 +475,30 @@ export function ModelConfigPage() {
       <div className="mb-4 rounded-lg border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
         默认值：上下文 {formatNumber(data?.defaults?.context_window_chars ?? 20000)} 字符 · 单条输入{' '}
         {formatNumber(data?.defaults?.max_input_chars ?? 19500)} 字符 · 输出{' '}
-        {formatNumber(data?.defaults?.max_output_tokens ?? 4096)} tokens（估算）。达到会话上限时网关返回 409
+        {formatNumber(data?.defaults?.max_output_tokens ?? 4096)} tokens（估算）。
+        模型目录来源：
+        <Badge variant={data?.catalog?.source === 'empty' ? 'warning' : 'outline'} className="mx-1 text-[10px]">
+          {data?.catalog?.source === 'upstream'
+            ? '上游实时 (/duckchat/v1/models)'
+            : data?.catalog?.source === 'cache'
+              ? 'SQLite 缓存'
+              : data?.catalog?.source === 'injected'
+                ? '注入目录'
+                : '未拉取'}
+        </Badge>
+        {data?.catalog?.fetchedAt ? `同步于 ${new Date(data.catalog.fetchedAt).toLocaleString('zh-CN')} · ` : ''}
+        上游默认模型：<code className="mx-1 rounded bg-muted px-1">{data?.catalog?.newChatDefault?.modelId || '—'}</code>
+        {(() => {
+          const limits = data?.catalog?.attachmentLimits;
+          const tiers = ['free', 'plus', 'pro'].filter((t) => Number.isFinite(Number(limits?.[t]?.files?.maxPagesPerFile)));
+          if (!tiers.length) return null;
+          return (
+            <span>
+              · PDF 页数上限（按身份档位）：{tiers.map((t) => `${t} ${limits?.[t]?.files?.maxPagesPerFile} 页`).join(' / ')} · 
+            </span>
+          );
+        })()}
+        达到会话上限时网关返回 409
         <code className="mx-1 rounded bg-muted px-1">conversation_limit_reached</code>
         ——请新建会话，或由客户端调用
         <code className="mx-1 rounded bg-muted px-1">POST /v1/compact</code>
@@ -501,15 +539,23 @@ export function ModelConfigPage() {
           <div className="space-y-1.5">
             <Label>默认模型 duck.defaultModel</Label>
             <Select
-              value={runtime?.defaultModel || 'gpt-6-luna'}
+              value={!runtime?.defaultModel ? '__auto__' : runtime.defaultModel}
               onValueChange={(value) =>
-                setRuntime((current) => (current ? { ...current, defaultModel: value } : current))
+                setRuntime((current) => (current ? { ...current, defaultModel: value === '__auto__' ? '' : value } : current))
               }
             >
               <SelectTrigger data-testid="model-config-default-model">
                 <SelectValue placeholder="选择默认模型" />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value="__auto__">
+                  <span className="flex items-center gap-1.5">
+                    <span>跟随上游默认（自动）</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {data?.catalog?.newChatDefault?.modelId || 'newChatDefault'}
+                    </span>
+                  </span>
+                </SelectItem>
                 {items.map((item) => (
                   <SelectItem key={item.id} value={item.id} disabled={item.paid && !runtime?.allowPaidModels}>
                     <span className="flex items-center gap-1.5">
@@ -590,7 +636,7 @@ export function ModelConfigPage() {
               data-testid="model-config-refresh"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              刷新上游能力
+              刷新模型列表
             </Button>
           </div>
         </CardHeader>
@@ -602,7 +648,15 @@ export function ModelConfigPage() {
               ))}
             </div>
           ) : items.length === 0 ? (
-            <EmptyState icon={SlidersHorizontal} title="没有可配置的模型" description="请先确认 /admin/api/models 正常返回。" />
+            <EmptyState
+              icon={SlidersHorizontal}
+              title="模型目录尚未加载"
+              description={
+                data?.catalog?.lastError
+                  ? `上游拉取失败：${data.catalog.lastError}。请检查代理或点击「刷新模型列表」重试。`
+                  : '请检查上游 / 代理连接后点击「刷新模型列表」。冷启动无缓存且上游不可达时模型请求会返回 503 model_catalog_unavailable。'
+              }
+            />
           ) : (
             <Table>
               <TableHeader>
@@ -682,11 +736,25 @@ export function ModelConfigPage() {
                           {(item.reasoning_efforts || []).length === 0 ? (
                             <span className="text-[11px] text-muted-foreground">不支持推理等级</span>
                           ) : (
-                            (item.reasoning_efforts || []).map((effort) => (
-                              <Badge key={effort} variant="secondary" className="px-1.5 py-0 text-[10px]">
-                                {effort}
-                              </Badge>
-                            ))
+                            (item.reasoning_efforts || []).map((effort) => {
+                              const accessItem = (item.reasoning_effort_access || []).find(
+                                (entry) => entry.id?.toLowerCase() === effort.toLowerCase()
+                              );
+                              const tiers = accessItem?.accessTier || accessItem?.access_tier || [];
+                              const minTier = tiers.includes('free')
+                                ? null
+                                : tiers.includes('plus')
+                                  ? 'plus'
+                                  : tiers.includes('pro')
+                                    ? 'pro'
+                                    : tiers[0] || null;
+                              return (
+                                <Badge key={effort} variant="secondary" className="px-1.5 py-0 text-[10px]">
+                                  {effort}
+                                  {minTier ? <span className="ml-0.5 opacity-70">({minTier})</span> : null}
+                                </Badge>
+                              );
+                            })
                           )}
                         </div>
                       </TableCell>

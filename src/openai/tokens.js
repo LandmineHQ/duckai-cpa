@@ -3,24 +3,9 @@
  *
  * duck.ai 不返回真实 token 用量；这里用 gpt-tokenizer（o200k）估算文本 token，
  * 图片/PDF 用保守公式，并把估算方式写入 usage.estimation，方便区分。
+ * v2.72：移除按具体模型 ID 的硬编码 token 表；优先读取模型 capabilities，否则用保守默认值。
  */
 import { encode } from 'gpt-tokenizer';
-
-/** 已知模型真实上下文（tokens）。未列出的模型用保守默认值。 */
-export const MODEL_CONTEXT_TOKENS = Object.freeze({
-  'gpt-6-luna': 1_000_000,
-  'gpt-5.6-terra': 400_000,
-  'gpt-5.6-sol': 400_000,
-  'gpt-5.4-mini': 400_000,
-  'claude-sonnet-5-5': 200_000,
-  'claude-opus-5-5': 200_000,
-  'claude-sonnet-4-6': 200_000,
-  'claude-opus-4-8': 200_000,
-  'claude-haiku-4-5': 200_000,
-  'mistral-small-2603': 128_000,
-  'tinfoil/gpt-oss-120b': 128_000,
-  'tinfoil/gemma4-31b': 128_000
-});
 
 export const DEFAULT_CONTEXT_TOKENS = 128_000;
 
@@ -92,7 +77,7 @@ export function modelContextTokens(model) {
   const id = typeof model === 'string' ? model : model?.id || model?.model || '';
   const explicit = Number(model?.contextWindowTokens || model?.capabilities?.contextWindowTokens);
   if (Number.isFinite(explicit) && explicit > 0) return Math.trunc(explicit);
-  return MODEL_CONTEXT_TOKENS[id] || DEFAULT_CONTEXT_TOKENS;
+  return DEFAULT_CONTEXT_TOKENS;
 }
 
 /** PDF 文本在页面上的字数量级（供 capacity 诊断，不作为 token 正式值）。 */
@@ -101,7 +86,6 @@ export function pdfTextCharCount(messages = []) {
 }
 
 export default {
-  MODEL_CONTEXT_TOKENS,
   DEFAULT_CONTEXT_TOKENS,
   countTextTokens,
   countImageTokens,

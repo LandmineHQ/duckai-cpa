@@ -20,7 +20,12 @@ import {
   planCompactionSplit,
   summarizeConversation
 } from '../../openai/compact.js';
-import { isPaidModel, resolveModel, resolveReasoningEffort } from '../../openai/models.js';
+import {
+  ensureCatalogLoaded,
+  resolveEffectiveTier,
+  resolveModel,
+  resolveReasoningEffort
+} from '../../openai/models.js';
 import { normalizeMessageImages } from '../../openai/image-context.js';
 import { badRequest, conflict, normalizeFinishReason, notFound, toOpenAIError } from '../../openai/errors.js';
 import { methodNotAllowed, requireMethod } from './helpers.js';
@@ -96,23 +101,24 @@ function sessionBusyError(sessionId) {
  * shared by session creation, messages and retry.
  * @returns {Record<string, any>} normalized override patch
  */
-function validateTurnOverrides(ctx, body) {
+function validateTurnOverrides(ctx, body, { tier = null } = {}) {
   const patch = {};
   let resolvedModel = null;
   if (body.model !== undefined) {
     if (typeof body.model !== 'string' || !body.model.trim()) {
       throw badRequest('"model" must be a non-empty string', 'model');
     }
-    resolvedModel = resolveModel(ctx.config, body.model);
+    resolvedModel = resolveModel(ctx.config, body.model, { ctx });
     patch.model = resolvedModel.id;
   }
   if (body.reasoningEffort !== undefined) {
     if (typeof body.reasoningEffort !== 'string') {
       throw badRequest('"reasoningEffort" must be a string', 'reasoningEffort');
     }
-    const modelForEffort = resolvedModel || resolveModel(ctx.config, body.model !== undefined ? body.model : undefined);
+    const modelForEffort = resolvedModel || resolveModel(ctx.config, body.model !== undefined ? body.model : undefined, { ctx });
     const reasoning = resolveReasoningEffort(modelForEffort.model, body.reasoningEffort, {
-      param: 'reasoningEffort'
+      param: 'reasoningEffort',
+      tier
     });
     patch.reasoningEffort = reasoning.effort;
   }
@@ -138,7 +144,7 @@ function validateSessionSettings(ctx, body, { isCreate = false } = {}) {
     patch.title = body.title;
   }
   if (isCreate) {
-    if (!patch.model) patch.model = resolveModel(ctx.config, undefined).id;
+    if (!patch.model) patch.model = resolveModel(ctx.config, undefined, { ctx }).id;
     if (!patch.reasoningEffort) patch.reasoningEffort = 'none';
     if (patch.webSearch === undefined) patch.webSearch = false;
     if (patch.imageGeneration === undefined) patch.imageGeneration = false;
@@ -189,6 +195,7 @@ function buildConversation(historyMessages, { appendUserContent, appendUserImage
 
 
 async function handleSessions(ctx, parts) {
+  await ensureCatalogLoaded(ctx);
   if (parts.length === 0) {
     if (ctx.method === 'GET' || ctx.method === 'HEAD') {
       ctx.json(200, { items: await ctx.sessions.listSessions() });
@@ -313,9 +320,13 @@ async function handleSessionCompact(ctx, sessionId) {
     });
     return;
   }
-  const resolved = resolveModel(ctx.config, body.model !== undefined ? body.model : session.model || undefined);
+  const resolved = resolveModel(ctx.config, body.model !== undefined ? body.model : session.model || undefined, { ctx });
   if (typeof ctx.selectIdentity === 'function') {
-    await ctx.selectIdentity({ sessionKey: sessionId, paidModel: isPaidModel(resolved.id), rebindPaid: true });
+    await ctx.selectIdentity({
+      sessionKey: sessionId,
+      paidModel: resolved.paid === true || resolved.model?.paid === true,
+      rebindPaid: true
+    });
   }
   const systemPrompt = composeSystemPrompt(ctx.config, resolved, []);
   let summary;
@@ -425,7 +436,7 @@ async function generateAssistantReply(ctx, params) {
     userMessage,
     conversation,
     resolved,
-    reasoning,
+    reasoning: initialReasoning,
     webSearch,
     imageGeneration,
     retryOf = null
@@ -438,7 +449,7 @@ async function generateAssistantReply(ctx, params) {
   if (ctx) ctx.systemPromptSnapshot = systemPrompt;
   // v2.11: compaction needs the routed identity (upstream summarize call).
   // v2.29：按模型是否需要订阅来路由；连接测试允许把已绑定的 free 身份改绑到订阅身份。
-  const paidModel = isPaidModel(resolved.id);
+  const paidModel = resolved.paid === true || resolved.model?.paid === true;
   let identityRoute = null;
   if (typeof ctx.selectIdentity === 'function') {
     identityRoute = await ctx.selectIdentity({ sessionKey: sessionId, paidModel, rebindPaid: true });
@@ -453,6 +464,15 @@ async function generateAssistantReply(ctx, params) {
       }
     }
   }
+  const reasoning = resolveReasoningEffort(
+    resolved.model,
+    initialReasoning?.requested ?? initialReasoning?.effort ?? 'none',
+    {
+      param: 'reasoningEffort',
+      tier: resolveEffectiveTier(ctx)
+    }
+  );
+  resolved.reasoning = reasoning;
   let activeConversation = conversation;
   let compactedInfo = null;
   let previousSummary = null;
@@ -494,7 +514,9 @@ async function generateAssistantReply(ctx, params) {
     const triggerEval = evaluateCompactionTrigger({
       config: ctx.config,
       messages: compactSplit.uncovered,
-      model: resolved
+      model: resolved,
+      modelCatalog: ctx.modelCatalog || ctx.duck?.modelCatalog || null,
+      client: ctx.duck || null
     });
     const shouldSummarize = params.forceCompact === true || triggerEval.should;
     if (shouldSummarize) {
@@ -998,7 +1020,7 @@ async function handleSessionMessage(ctx, sessionId) {
     throw sessionBusyError(sessionId);
   }
   try {
-    const resolved = resolveModel(ctx.config, body.model !== undefined ? body.model : existing.model || undefined);
+    const resolved = resolveModel(ctx.config, body.model !== undefined ? body.model : existing.model || undefined, { ctx });
     const reasoning = resolveReasoningEffort(
       resolved.model,
       body.reasoningEffort !== undefined ? body.reasoningEffort : existing.reasoningEffort || 'none',
@@ -1087,7 +1109,7 @@ async function handleSessionRetry(ctx, sessionId, messageId) {
     }
 
     const updated = prepared.session;
-    const resolved = resolveModel(ctx.config, updated.model || undefined);
+    const resolved = resolveModel(ctx.config, updated.model || undefined, { ctx });
     const reasoning = resolveReasoningEffort(resolved.model, updated.reasoningEffort || 'none', {
       param: 'reasoningEffort'
     });

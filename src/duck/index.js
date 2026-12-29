@@ -21,7 +21,12 @@ import {
   redactSnippet,
   SSEProtocolError
 } from './sse.js';
-import { DUCK_MODELS, DEFAULT_MODEL, MODEL_ALIASES, findModel, getApiModelCatalog, getModelCapabilities } from './models.js';
+import {
+  createModelCatalogStore,
+  normalizeUpstreamModelsPayload,
+  getAllowedReasoningEfforts,
+  LAZY_RETRY_COOLDOWN_MS
+} from './models.js';
 import { IdentityStore, IdentityError, MemoryIdentityStore, createIdentityStore } from './identity.js';
 import { ProxyManager, ProxyError, createProxyManager } from './proxy.js';
 import { detectImageFormat, normalizeFormat } from './image-format.js';
@@ -589,12 +594,15 @@ function extractMessageText(content) {
  * @param {string | null | undefined} effort
  * @returns {string}
  */
-export function normalizeReasoningEffort(model, effort) {
+export function normalizeReasoningEffort(model, effort, options = {}) {
   const requested = typeof effort === 'string' && effort ? effort : 'none';
   const requestedIndex = REASONING_EFFORTS.indexOf(requested);
   if (requestedIndex === -1) return 'none';
-  const entry = findModel(model || '');
-  const supported = entry && Array.isArray(entry.reasoningEfforts) ? entry.reasoningEfforts.filter((value) => REASONING_EFFORTS.includes(value)) : [];
+  const catalog = options.modelCatalog || null;
+  const entry = options.modelEntry || (catalog && typeof catalog.findModel === 'function' ? catalog.findModel(model || '') : null);
+  const supported = entry
+    ? getAllowedReasoningEfforts(entry, options.tier || null).filter((value) => REASONING_EFFORTS.includes(value))
+    : [];
   if (!supported.length) return requested;
   if (supported.includes(requested)) return requested;
   let best = null;
@@ -643,7 +651,20 @@ export class DuckClient {
     this.config = config;
     this.baseUrl = String(config.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.userAgent = config.userAgent || DEFAULT_USER_AGENT;
-    this.defaultModel = config.defaultModel || DEFAULT_MODEL;
+    this.defaultModel = typeof config.defaultModel === 'string' && config.defaultModel.trim() ? config.defaultModel.trim() : null;
+    this.modelAliases = config.modelAliases || config.models?.aliases || null;
+    this.modelCatalog =
+      options.modelCatalog ||
+      config.modelCatalog ||
+      createModelCatalogStore({
+        dataDir: config.dataDir || config.identityDir || config.identity?.dataDir || null,
+        logger: config.logger || null,
+        ttlMs: config.modelCatalogTtlMs
+      });
+    this._modelsRefreshPromise = null;
+    this._modelsInitPromise = null;
+    /** @type {any} */
+    this._latestCapabilitiesProbe = null;
     this.timeoutMs = config.timeoutMs ?? 120000;
     this.warmup = config.warmup !== false;
     this.strictInit = config.strictInit === true;
@@ -907,6 +928,17 @@ export class DuckClient {
           await this.challenge.noteChallengeFromHeader(capabilitiesResult.challengeHeader).catch(() => {});
         }
       }
+      // Dynamic model catalog: load SQLite cache first, then refresh from `/duckchat/v1/models` (non-fatal).
+      try {
+        await this.modelCatalog.init();
+      } catch (caught) {
+        this.logger?.warn?.('[duck:models] catalog cache init failed', { error: caught?.message });
+      }
+      try {
+        await this.refreshModelCatalog({ force: false });
+      } catch (caught) {
+        this.logger?.warn?.('[duck:models] model catalog refresh failed during init', { error: caught?.message });
+      }
       if (this.warmup && (!error || this.strictInit)) {
         try {
           await this._semaphore.run(async () => {
@@ -928,12 +960,149 @@ export class DuckClient {
   }
 
   /**
-   * Static model catalog in v2 shape (`ADMIN_API_V2.md` §4): free/paid flags, tier, availability,
+   * Fetch `GET /duckchat/v1/models` directly (no VQD challenge chain interaction).
+   * @param {{ etag?: string | null, signal?: AbortSignal }} [options]
+   */
+  async fetchModels(options = {}) {
+    const headers = {
+      'user-agent': this.userAgent,
+      accept: 'application/json',
+      'accept-language': 'en-US,en;q=0.9',
+      origin: this.baseUrl,
+      referer: `${this.baseUrl}/`
+    };
+    if (options.etag) headers['if-none-match'] = String(options.etag);
+    try {
+      const authToken =
+        this.identityStore && typeof this.identityStore.getAuthToken === 'function'
+          ? this.identityStore.getAuthToken()
+          : null;
+      if (authToken && !authToken.expired && authToken.token) {
+        headers.authorization = `Bearer ${authToken.token}`;
+      }
+    } catch {
+      // ignore auth header failure
+    }
+    let response;
+    try {
+      response = await this._fetch(`${this.baseUrl}/duckchat/v1/models`, {
+        method: 'GET',
+        headers,
+        signal: options.signal || AbortSignal.timeout(Math.min(this.timeoutMs, 20000))
+      });
+    } catch (error) {
+      throw toDuckError(error);
+    }
+    const etag = response.headers?.get?.('etag') || null;
+    if (response.status === 304) {
+      return { notModified: true, etag, payload: null };
+    }
+    const rawText = await response.text().catch(() => '');
+    if (!response.ok) {
+      throw new DuckError(`GET /duckchat/v1/models failed (HTTP ${response.status})`, {
+        status: response.status === 429 ? 429 : 502,
+        type: response.status === 429 ? 'rate_limit_exceeded' : 'upstream_error',
+        retriable: response.status === 429 || response.status >= 500,
+        transportStatus: response.status,
+        detail: { status: response.status, body: rawText.slice(0, 500) }
+      });
+    }
+    let parsed = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      parsed = null;
+    }
+    const normalized = normalizeUpstreamModelsPayload(parsed);
+    if (!normalized) {
+      throw new DuckError('GET /duckchat/v1/models returned invalid payload (missing models array)', {
+        status: 502,
+        type: 'upstream_protocol_mismatch',
+        code: 'upstream_protocol_mismatch',
+        retriable: false
+      });
+    }
+    return { notModified: false, etag, payload: parsed };
+  }
+
+  /**
+   * Refresh the dynamic model catalog from `/duckchat/v1/models` with single-flight dedupe,
+   * TTL / ETag 304 support, and lazy-retry cooldown. Non-fatal; returns `{ ok, snapshot, error? }`.
+   * @param {{ force?: boolean }} [options]
+   */
+  async refreshModelCatalog(options = {}) {
+    const force = options.force === true;
+    const now = Date.now();
+    if (!force) {
+      if (this.modelCatalog.hasModels() && typeof this.modelCatalog.isFresh === 'function' && this.modelCatalog.isFresh(now)) {
+        return { ok: true, notModified: false, skipped: 'fresh', snapshot: this.modelCatalog.getSnapshot() };
+      }
+      if (
+        !this.modelCatalog.hasModels() &&
+        this.modelCatalog._lastAttemptAt &&
+        now - this.modelCatalog._lastAttemptAt < LAZY_RETRY_COOLDOWN_MS
+      ) {
+        return { ok: false, skipped: 'cooldown', error: this.modelCatalog._lastError, snapshot: this.modelCatalog.getSnapshot() };
+      }
+    }
+    if (this._modelsRefreshPromise) {
+      return this._modelsRefreshPromise;
+    }
+    const task = (async () => {
+      try {
+        const etag = options.ignoreEtag === true ? null : this.modelCatalog._etag || null;
+        const result = await this.fetchModels({ etag });
+        if (result.notModified) {
+          this.modelCatalog.touchNotModified({ etag: result.etag || etag, fetchedAt: Date.now() });
+          if (force) this.modelCatalog.clearSummarizeUnsupported();
+          return { ok: true, notModified: true, snapshot: this.modelCatalog.getSnapshot() };
+        }
+        this.modelCatalog.setSnapshot(result.payload, {
+          source: 'upstream',
+          etag: result.etag,
+          fetchedAt: Date.now(),
+          persist: true
+        });
+        if (force) this.modelCatalog.clearSummarizeUnsupported();
+        return { ok: true, notModified: false, snapshot: this.modelCatalog.getSnapshot() };
+      } catch (error) {
+        this.modelCatalog.recordFetchFailure(error);
+        this.logger?.warn?.('[duck:models] refresh failed; retaining cached catalog if available', {
+          error: error?.message || String(error),
+          cachedCount: this.modelCatalog._models?.length || 0
+        });
+        return { ok: false, notModified: false, error: error?.message || String(error), snapshot: this.modelCatalog.getSnapshot() };
+      }
+    })();
+    this._modelsRefreshPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (this._modelsRefreshPromise === task) this._modelsRefreshPromise = null;
+    }
+  }
+
+  /**
+   * Dynamic model catalog in v2 shape (`ADMIN_API_V2.md` §4): free/paid flags, tier, availability,
    * supported reasoning efforts and API-level tool names. A defensive copy is returned.
    * @returns {Array<Record<string, any>>}
    */
   getModelCatalog() {
-    return getApiModelCatalog();
+    return this.modelCatalog.getModels();
+  }
+
+  /** Full snapshot metadata (`source`, `fetchedAt`, `newChatDefault`, `attachmentLimits`, ...). */
+  getModelCatalogState() {
+    return this.modelCatalog.getSnapshot();
+  }
+
+  /** Resolve effective default model id (configured override → upstream newChatDefault → first free → first). */
+  getDefaultModel() {
+    const configured = this.defaultModel || this.config?.defaultModel || null;
+    const resolved = this.modelCatalog.getDefaultModelId(configured, this.modelAliases || this.config?.modelAliases || null);
+    if (resolved) return resolved;
+    if (configured) return configured;
+    return null;
   }
 
   /**
@@ -949,6 +1118,7 @@ export class DuckClient {
         await this.challenge.noteChallengeFromHeader(probe.challengeHeader).catch(() => {});
       }
     }
+    const modelCatalog = typeof this.modelCatalog.getSummary === 'function' ? this.modelCatalog.getSummary() : null;
     const challenge = this.challenge.stats();
     const { recentErrors, ...stats } = this._stats;
     const now = Date.now();
@@ -961,6 +1131,7 @@ export class DuckClient {
       version: this.challenge.version,
       initDone: this._initDone,
       capabilities: this.capabilities,
+      modelCatalog,
       strictProtocol: this.strictProtocol,
       identity,
       durableStream: {
@@ -1018,10 +1189,13 @@ export class DuckClient {
    * }>}
    */
   async chat(params = {}, handlers = {}) {
-    const requestedModel = params.model || this.defaultModel;
+    const requestedModel = params.model || this.getDefaultModel();
     const model = this._resolveModel(requestedModel);
     const requestedEffort = params.reasoningEffort || 'none';
-    const reasoningEffort = normalizeReasoningEffort(model, requestedEffort);
+    const reasoningEffort = normalizeReasoningEffort(model, requestedEffort, {
+      modelCatalog: this.modelCatalog,
+      tier: this.identitySummary?.()?.authTier || null
+    });
     const messages = Array.isArray(params.messages) ? params.messages : [];
     if (!messages.length) {
       throw new DuckError('messages is required and must be a non-empty array', { status: 400, type: 'invalid_request', retriable: false });
@@ -1194,7 +1368,7 @@ export class DuckClient {
    * @returns {Promise<{ ok: true, text: string, version: number|null, coveredPairCount: number|null, fixedCostWindowUsage: any, raw: any }>}
    */
   async summarizeNative(params = {}) {
-    const model = this._resolveModel(params.model || this.defaultModel);
+    const model = this._resolveModel(params.model || this.getDefaultModel());
     const allMessages = Array.isArray(params.messages) ? params.messages : [];
     const coveredPairCount = Number.isFinite(Number(params.coveredPairCount)) ? Math.max(0, Math.floor(Number(params.coveredPairCount))) : 0;
     // The summarize endpoint expects `newMessages` as `{role,text}` entries (not chat `content`),
@@ -1364,7 +1538,7 @@ export class DuckClient {
     if (!prompt) throw new DuckError('prompt is required for imageGeneration', { status: 400, type: 'invalid_request', retriable: false });
     const result = await this.chat(
       {
-        model: params.model || this.defaultModel,
+        model: params.model || this.getDefaultModel(),
         messages: [{ role: 'user', content: prompt }],
         imageGeneration: true,
         reasoningEffort: 'none',
@@ -2466,8 +2640,9 @@ export class DuckClient {
 
   /** @param {string} modelId */
   _resolveModel(modelId) {
-    const entry = findModel(modelId || '');
-    return entry ? entry.model : modelId || this.defaultModel;
+    const raw = modelId || this.getDefaultModel() || '';
+    const entry = this.modelCatalog.findModel(raw, this.modelAliases || this.config?.modelAliases || null);
+    return entry ? entry.model : raw;
   }
 
   /** @param {string} configured */
@@ -2599,12 +2774,9 @@ export function createDuckClientForIdentity(identityRecord, config = {}) {
 }
 
 export {
-  DUCK_MODELS,
-  DEFAULT_MODEL,
-  MODEL_ALIASES,
-  findModel,
-  getApiModelCatalog,
-  getModelCapabilities,
+  createModelCatalogStore,
+  normalizeUpstreamModelsPayload,
+  getAllowedReasoningEfforts,
   ChallengeManager,
   ChallengeError,
   DEFAULT_USER_AGENT,

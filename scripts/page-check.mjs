@@ -765,31 +765,36 @@ function buildChecks(options) {
     }
   });
   checks.push({
-    name: '模型上下文能力（v2.11）',
+    name: '模型上下文能力（v2.11/v2.72 动态目录）',
     async run() {
       const v1 = await fetchJson(base + '/v1/models', { headers: { authorization: 'Bearer ' + options.apiKey } });
       assert(v1.response.status === 200, 'GET /v1/models HTTP ' + v1.response.status);
-      const luna = (v1.json.data || []).find((model) => model.id === 'gpt-6-luna');
-      assert(luna, '/v1/models 缺少 gpt-6-luna');
-      assert(luna.context_window_chars === 20000, 'context_window_chars 应为 20000（实际 ' + luna.context_window_chars + '）');
-      assert(luna.max_input_chars === 19500, 'max_input_chars 应为 19500');
-      assert(luna.max_input_tokens === Math.floor(19500 / 3), 'max_input_tokens 应为 6500');
-      assert(luna.max_output_tokens === 4096, 'max_output_tokens 应为 4096');
-      assert(luna.max_output_tokens_estimated === true, 'max_output_tokens 应标注 estimated');
-      assert(luna.compaction_supported === false, 'gpt-6-luna compaction_supported 应为 false');
-      assert(luna.session_limit_behavior === 'new_chat', 'gpt-6-luna session_limit_behavior 应为 new_chat');
-      assert(luna.capabilities?.webSearch === true && luna.capabilities?.imageGeneration === true, 'capabilities 应含 webSearch/imageGeneration');
+      assert(['upstream', 'cache'].includes(v1.json.catalog_source), '动态目录来源应为 upstream/cache（实际 ' + v1.json.catalog_source + '）');
+      const limits = v1.json.attachment_limits || {};
+      assert((limits.free?.files?.maxPagesPerFile || 0) > 0, 'attachment_limits.free.files.maxPagesPerFile 应 > 0');
+      const models = v1.json.data || [];
+      assert(models.length > 0, '/v1/models 不应为空');
+      const sample = models.find((model) => model.id === v1.json.default_model) || models.find((model) => !model.paid && !model.alias_of) || models[0];
+      assert(sample, '/v1/models 缺少可用样本模型');
+      const expectedCw = Number.isFinite(sample.context_window_chars) ? sample.context_window_chars : 20000;
+      const expectedMi = Number.isFinite(sample.max_input_chars) ? sample.max_input_chars : 19500;
+      assert(sample.context_window_chars === expectedCw, 'context_window_chars 缺失');
+      assert(sample.max_input_chars === expectedMi, 'max_input_chars 缺失');
+      assert(sample.max_input_tokens === Math.floor(expectedMi / 3), 'max_input_tokens 与 max_input_chars/3 不一致');
+      assert(typeof sample.max_output_tokens === 'number' && sample.max_output_tokens > 0, 'max_output_tokens 应为正数');
+      assert(typeof sample.max_output_tokens_estimated === 'boolean', 'max_output_tokens_estimated 应为 boolean');
+      assert(typeof sample.compaction_supported === 'boolean', 'compaction_supported 应为 boolean');
+      assert(sample.session_limit_behavior === (sample.compaction_supported ? 'summarize_and_continue' : 'new_chat'), 'session_limit_behavior 与 compaction_supported 不一致');
+      assert(sample.capabilities && typeof sample.capabilities === 'object', 'capabilities 缺失');
       const admin = await fetchJson(base + '/admin/api/models', { headers: auth });
       assert(admin.response.status === 200, 'GET /admin/api/models 失败');
-      const adminLuna = (admin.json.items || []).find((model) => model.id === 'gpt-6-luna');
-      assert(adminLuna?.context_window_chars === 20000, 'admin models 缺少 context_window_chars');
-      assert(adminLuna?.max_input_tokens === Math.floor(19500 / 3), 'admin models max_input_tokens 不一致');
-      assert(adminLuna?.session_limit_behavior === 'new_chat', 'admin models 应含 session_limit_behavior');
-      const mini = (v1.json.data || []).find((model) => model.id === 'gpt-5.4-mini');
-      assert(mini?.compaction_supported === true, 'gpt-5.4-mini compaction_supported 应为 true');
-      assert(mini?.session_limit_behavior === 'summarize_and_continue', 'gpt-5.4-mini session_limit_behavior 应为 summarize_and_continue');
-      assert(mini?.compaction_trigger === 'tokens', 'gpt-5.4-mini compaction_trigger 应为 tokens');
-      return 'chars=20000 inputChars=19500 tokens=6500 output=4096 capabilities/compaction OK';
+      const adminSample = (admin.json.items || []).find((model) => model.id === sample.id);
+      assert(adminSample, 'admin models 缺少样本模型 ' + sample.id);
+      assert(adminSample.context_window_chars === sample.context_window_chars, 'admin models context_window_chars 不一致');
+      assert(adminSample.max_input_tokens === sample.max_input_tokens, 'admin models max_input_tokens 不一致');
+      assert(adminSample.compaction_supported === sample.compaction_supported, 'admin models compaction_supported 不一致');
+      assert(adminSample.session_limit_behavior === sample.session_limit_behavior, 'admin models session_limit_behavior 不一致');
+      return 'catalog=' + v1.json.catalog_source + ' models=' + models.length + ' sample=' + sample.id + ' pages(free)=' + limits.free.files.maxPagesPerFile + ' capabilities OK';
     }
   });
 
@@ -871,22 +876,22 @@ function buildChecks(options) {
   });
 
   checks.push({
-    name: '模型压缩能力 + summary 编辑/清除（v2.12）',
+    name: '模型压缩能力 + summary 编辑/清除（v2.12/v2.72）',
     async run() {
       const v1 = await fetchJson(base + '/v1/models', { headers: { authorization: 'Bearer ' + options.apiKey } });
       assert(v1.response.status === 200, 'GET /v1/models HTTP ' + v1.response.status);
-      const luna = (v1.json.data || []).find((model) => model.id === 'gpt-6-luna');
-      const mini = (v1.json.data || []).find((model) => model.id === 'gpt-5.4-mini');
-      assert(luna?.compaction_supported === false, 'gpt-6-luna compaction_supported 应为 false');
-      assert(mini?.compaction_supported === true, 'gpt-5.4-mini compaction_supported 应为 true');
-      assert(typeof luna.activation_target_pair_count === 'number', '缺少 activation_target_pair_count');
-      assert(luna.input_char_limit === 16000, 'input_char_limit 应为 16000');
-      assert(luna.capabilities?.compactionSupported === false, 'capabilities.compactionSupported 应为 false');
+      const models = v1.json.data || [];
+      const sample = models.find((model) => model.id === 'gpt-5.4-mini') || models.find((model) => !model.alias_of) || models[0];
+      assert(sample, '/v1/models 缺少可用样本模型');
+      assert(typeof sample.compaction_supported === 'boolean', 'compaction_supported 应为 boolean');
+      assert(typeof sample.activation_target_pair_count === 'number', '缺少 activation_target_pair_count');
+      assert(typeof sample.input_char_limit === 'number' && sample.input_char_limit > 0, 'input_char_limit 应为正数');
+      assert(typeof sample.capabilities?.compactionSupported === 'boolean', 'capabilities.compactionSupported 应为 boolean');
       const admin = await fetchJson(base + '/admin/api/models', { headers: auth });
-      const adminLuna = (admin.json.items || []).find((model) => model.id === 'gpt-6-luna');
-      assert(adminLuna?.compaction_supported === false, 'admin models compaction_supported 不一致');
+      const adminSample = (admin.json.items || []).find((model) => model.id === sample.id);
+      assert(adminSample?.compaction_supported === sample.compaction_supported, 'admin models compaction_supported 不一致');
 
-      const created = await fetchJson(base + '/admin/api/test/sessions', { headers: auth, method: 'POST', body: { title: 'pagecheck-summary', model: 'gpt-5.4-mini' } });
+      const created = await fetchJson(base + '/admin/api/test/sessions', { headers: auth, method: 'POST', body: { title: 'pagecheck-summary', model: sample.id } });
       assert(created.response.status === 201, 'create session HTTP ' + created.response.status);
       const sessionId = created.json.session.id;
       const patched = await fetchJson(base + '/admin/api/test/sessions/' + encodeURIComponent(sessionId) + '/summary', {
@@ -911,7 +916,7 @@ function buildChecks(options) {
       assert(cleared.response.status === 200, 'DELETE summary HTTP ' + cleared.response.status);
       assert(cleared.json.cleared === true && cleared.json.summary === null, 'DELETE 应 cleared 且 summary null');
       await fetchJson(base + '/admin/api/test/sessions/' + encodeURIComponent(sessionId), { headers: auth, method: 'DELETE' });
-      return 'compaction_supported(luna=false/mini=true) + summary PATCH/DELETE';
+      return 'compaction_supported(' + sample.id + '=' + sample.compaction_supported + ') + summary PATCH/DELETE';
     }
   });
 

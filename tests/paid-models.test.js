@@ -18,12 +18,12 @@ import { MockDuckClient } from './helpers/mock-duck.js';
 const FREE_MODELS = [
   'gpt-6-luna',
   'gpt-5.4-mini',
-  'claude-haiku-4-5',
+  'claude-haiku-5-5',
   'mistral-small-2603',
   'tinfoil/gpt-oss-120b',
   'tinfoil/gemma4-31b'
 ];
-const PAID_MODELS = ['gpt-5.6-terra', 'gpt-5.6-sol', 'claude-sonnet-5-5', 'claude-opus-5-5'];
+const PAID_MODELS = ['gpt-6.1-terra', 'gpt-6.2-sol', 'claude-sonnet-5-5', 'claude-opus-5-5'];
 
 function findModel(models, id) {
   return models.find((model) => model.id === id);
@@ -85,7 +85,7 @@ test('/v1/models：免费/付费字段齐全且分类正确（默认 allowPaidMo
 });
 
 test('默认 allowPaidModels=false：付费模型请求 → 403 model_requires_subscription，不触达上游', async () => {
-  for (const id of ['claude-opus-5-5', 'gpt-5.6-sol']) {
+  for (const id of ['claude-opus-5-5', 'gpt-6.2-sol']) {
     const duck = new MockDuckClient();
     await withServer({ duck }, async ({ baseUrl }) => {
       const res = await v1Request(baseUrl, '/v1/chat/completions', {
@@ -122,9 +122,9 @@ test('默认 allowPaidModels=false：付费模型请求 → 403 model_requires_s
   });
 });
 
-test('免费模型默认放行（gpt-6-luna 与别名 gpt-6）', async () => {
+test('免费模型默认放行（gpt-6-luna 与配置别名 gpt-6）', async () => {
   const duck = new MockDuckClient();
-  await withServer({ duck }, async ({ baseUrl }) => {
+  await withServer({ duck, config: makeConfig({ models: { aliases: { 'gpt-6': 'gpt-6-luna' } } }) }, async ({ baseUrl }) => {
     for (const model of ['gpt-6-luna', 'gpt-6']) {
       const res = await v1Request(baseUrl, '/v1/chat/completions', {
         method: 'POST',
@@ -164,7 +164,7 @@ test('allowPaidModels=true：付费模型放行到上游；上游 ERR_ACCOUNT_LI
   await withServer({ duck: limited, config }, async ({ baseUrl }) => {
     const res = await v1Request(baseUrl, '/v1/chat/completions', {
       method: 'POST',
-      body: chatBody('gpt-5.6-terra')
+      body: chatBody('gpt-6.1-terra')
     });
     assert.equal(res.status, 403);
     assert.equal(res.json.error.code, 'upstream_subscription_required');

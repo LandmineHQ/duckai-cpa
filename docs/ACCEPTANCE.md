@@ -1869,3 +1869,45 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
   未为 jsdom 套件新增 CDP/Playwright 浏览器测试（真实 Chrome 几何验收为本轮手工执行，不进 CI）；
   未将大图片内存峰值做成可配置硬限额。以上均为有意取舍，不是已修复项。
 - 前端摘要卡 UI 只展示「覆盖 N 条消息」与「节省 X 字符」，未展示图片数（本轮未新增 UI）。
+
+---
+
+## 2.71 v2.72 动态模型目录：彻底去硬编码重构（2026-12-30）
+
+### 2.71.1 变更摘要
+
+- **零硬编码模型表**：彻底移除 `DUCK_MODELS`、`FREE_MODEL_IDS`、`PAID_MODEL_IDS`、`COMPACTION_MODELS`、`COMPACTION_INTERNAL_ONLY`、`COMPACTION_SUPPORTED_MODELS`、`MODEL_CONTEXT_TOKENS`、`getStaticCatalog()` 与内置 `gpt-6` 别名表；新增静态防回归单测守卫 `tests/dynamic-model-catalog.test.js`。
+- **唯一目录来源 `GET /duckchat/v1/models`**：`DuckClient.fetchModels` 无需 VQD 挑战即可拉取上游 `models[]`、`attachmentLimits` 与 `newChatDefault`；`ModelCatalogStore`（`src/duck/models.js`）将快照持久化到 SQLite `meta`（`model_catalog.snapshot`）。
+- **刷新与冷启动契约**：启动加载 SQLite 缓存并刷新上游；后台每 15 分钟（`config.models.catalog.refreshIntervalMs=900000`）带 `If-None-Match` 刷新（复用 `304`）；并发刷新单飞去重；空目录 15s 冷却后懒刷新；手动 `POST /admin/api/models/refresh` 强制刷新。冷启动无缓存且上游不可达时 `/v1/models` 返回空数组（`catalog_source: "empty"`），依赖模型的端点返回 HTTP 503 `model_catalog_unavailable`。
+- **自学习压缩**：纯文本历史默认乐观尝试原生 `/summarize`；遇到 404 / `ERR_MODEL_UNAVAILABLE` 自动回退 chat 摘要并持久化到 SQLite `model_catalog.summarize_unsupported`（24h TTL；手动刷新清空重学）；动态更新 `compaction_supported` / `session_limit_behavior`。
+- **动态能力生效**：免费/付费档位完全由上游 `accessTier` 推导；默认模型跟随 `newChatDefault.modelId` → 首个免费 → 首个；请求侧按路由身份 tier 按 `reasoningEffortAccess` 过滤/降级 `reasoning_effort`；PDF 页数上限由 `attachmentLimits[tier].files.maxPagesPerFile` 动态推导（`config.context.pdfSpill.maxPages` 显式覆盖优先）。
+- **前端与脚本**：`webapp/` 模型配置页、连接测试、生图页与示例页移除硬编码模型 ID，新增动态目录状态徽章、`newChatDefault`、`attachmentLimits` 展示与手动刷新按钮；`scripts/page-check.mjs`、`scripts/limit-probe-gateway.mjs`、`scripts/limit-probe.mjs`、`scripts/smoke.js` 全部改为动态读取模型列表。
+
+### 2.71.2 离线验证
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 前端构建 | `npm run build:web` | 成功（`web/assets/index-C65u6DRC.js`、`web/assets/index-fJ7cwoBQ.css`） |
+| 构建契约 | `node scripts/build-check.mjs` | **16 passed, 0 failed** |
+| 全量离线测试 | `npm test` | **700 / 700 PASS，fail 0**（duration 490.0 s；含 `dynamic-model-catalog.test.js` 8/8 及 jsdom 前端测试） |
+| mock 冒烟 | `node scripts/smoke.js --mock --search` | **9 passed, 0 failed, 0 skipped** |
+
+### 2.71.3 真实上游 Live 验收（隔离临时目录 + 本地代理 `127.0.0.1:10808`）
+
+全程零对话额度消耗，不触碰用户 `data/` 配置与真实账号凭证：
+
+| 检查项 | 实测结果 |
+| --- | --- |
+| `GET /v1/models`（首次实时拉取） | HTTP 200；`catalog_source: "upstream"`；`default_model: "gpt-6-luna"`；10 个 canonical 模型（`gpt-6.1-terra, gpt-6-luna, gpt-5.4-mini, gpt-6.2-sol, claude-sonnet-5-5, claude-haiku-5-5, claude-opus-5-5, mistral-small-2603, tinfoil/gpt-oss-120b, tinfoil/gemma4-31b`；含 `duck-` 前缀共 20 项）；`attachment_limits`：`free=15 / plus=35 / pro=50` |
+| `GET /admin/api/models` | HTTP 200；返回 10 个模型及 `catalog.source = "upstream"` |
+| `GET /admin/api/models/config` | HTTP 200；`items = 10`；`catalog.source = "upstream"`；`catalog.newChatDefault.modelId = "gpt-6-luna"` |
+| `POST /admin/api/models/refresh` | HTTP 200；`ok = true`；`catalogSource = "upstream"`；`modelCount = 10` |
+| `node scripts/page-check.mjs`（不加 `--allow-upstream`） | **22 passed, 0 failed**（含 v2.11/v2.72 动态目录能力校验与手动 compact 校验；3 项依赖 Sync 恢复码的检查按预期 SKIP） |
+| 断网重启（SQLite 缓存恢复） | 停止临时网关并将代理指向不可达 `127.0.0.1:1` 后重启：`GET /v1/models` 返回 HTTP 200，`catalog_source: "cache"`，10 个 canonical 模型完整可用，`default_model: "gpt-6-luna"` |
+
+临时网关进程与临时数据目录已在验收结束后全部清理。
+
+### 2.71.4 未覆盖项说明
+
+- 本轮未消耗真实 duck.ai 对话额度进行人工浏览器点击验收；前端交互与渲染已通过 `build-check.mjs`（16/16）、`npm test` 中的全部 `web-*.test.js`（jsdom 挂载真实构建产物）以及 `page-check.mjs` 静态资源与 API 契约检查覆盖。
+- 真实对话调用时不同模型对原生 `/summarize` 的实际 404 拉黑与后续自动回退行为，已通过 `tests/dynamic-model-catalog.test.js`（委托真实 `src/duck/compact.js#summarizeMessages`）离线验证。

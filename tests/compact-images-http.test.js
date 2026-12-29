@@ -69,6 +69,7 @@ async function sendMessage(env, sessionId, content, images) {
 
 test('管理后台手动压缩：含图历史渲染为 conversation-context.pdf 并作为 file part 发送', async () => {
   const duck = new ProtocolSummarizingDuck();
+  duck.modelCatalog.markNativeSummarizeUnsupported('gpt-6-luna', 'ERR_MODEL_UNAVAILABLE');
   await withServer({ config: makeConfig(compactConfig()), duck }, async (env) => {
     const session = await createSession(env, '含图手动压缩');
 
@@ -131,6 +132,7 @@ test('管理后台手动压缩：含图历史渲染为 conversation-context.pdf 
 
 test('管理后台手动压缩：图片无法嵌入 PDF → 502 summary_image_incomplete，且不覆盖既有摘要', async () => {
   const duck = new ProtocolSummarizingDuck();
+  duck.modelCatalog.markNativeSummarizeUnsupported('gpt-6-luna', 'ERR_MODEL_UNAVAILABLE');
   await withServer({ config: makeConfig(compactConfig()), duck }, async (env) => {
     const session = await createSession(env, '坏图手动压缩');
 

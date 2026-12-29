@@ -22,18 +22,19 @@ import {
   TOOL_WEB_SEARCH,
   effectiveModelTools,
   isModelAvailable,
-  getStaticCatalog,
-  resolveModel
+  getCatalog,
+  resolveModel,
+  ensureCatalogLoaded
 } from '../openai/models.js';
 import { fetchDocument } from './fetch-document.js';
 
 const SNIPPET_MAX_CHARS = 200;
 
-function webSearchModelIds(config) {
-  const catalog = getStaticCatalog();
+function webSearchModelIds(config, ctx = null) {
+  const catalog = getCatalog(ctx);
   const ids = [];
   for (const entry of catalog) {
-    if (!isModelAvailable(config, entry)) continue;
+    if (!isModelAvailable(config, entry, ctx)) continue;
     const { enabled } = effectiveModelTools(config, entry);
     if (enabled.includes(TOOL_WEB_SEARCH)) ids.push(entry.id);
   }
@@ -41,8 +42,8 @@ function webSearchModelIds(config) {
 }
 
 /** 选出实际用于检索的模型；不支持 web_search / 不可用时给出可操作的中文错误。 */
-export function resolveSearchModel(config) {
-  return resolveSearchModelDetails(config).id;
+export function resolveSearchModel(config, ctx = null) {
+  return resolveSearchModelDetails(config, ctx).id;
 }
 
 /**
@@ -52,16 +53,16 @@ export function resolveSearchModel(config) {
  * `chat.js` 用 `config.duck.allowPaidModels === true && resolved.model.paid` 计算，
  * Search 若只传 id 就会丢掉 paid，拿 free 身份去跑付费模型。
  */
-export function resolveSearchModelDetails(config) {
+export function resolveSearchModelDetails(config, ctx = null) {
   const configured = config?.webTools?.searchModel || null;
   let resolved;
   try {
-    resolved = resolveModel(config, configured || undefined, { param: 'model' });
+    resolved = resolveModel(config, configured || undefined, { param: 'model', ctx });
   } catch (error) {
     // 付费模型未开启等策略错误原样抛出（403 语义不应被降级成 400）。
     if (error?.code !== 'model_not_found' && error?.code !== 'model_required') throw error;
     // 配错模型 id 时把可用清单换成「支持搜索」的清单，而不是全部模型。
-    const available = webSearchModelIds(config);
+    const available = webSearchModelIds(config, ctx);
     throw badRequest(
       `配置项 webTools.searchModel 指向的模型不可用${configured ? `（"${configured}"）` : ''}。` +
         `可用于搜索的模型：${available.join(', ') || '(无)'}`,
@@ -72,7 +73,7 @@ export function resolveSearchModelDetails(config) {
 
   const { enabled } = effectiveModelTools(config, resolved.model);
   if (!enabled.includes(TOOL_WEB_SEARCH)) {
-    const available = webSearchModelIds(config);
+    const available = webSearchModelIds(config, ctx);
     throw badRequest(
       `模型 "${resolved.id}" 不支持 web_search，无法用于 /v1/tools/search。` +
         `可用于搜索的模型：${available.join(', ') || '(无)'}`,
@@ -355,7 +356,8 @@ export async function runDuckSearch(ctx, params, deps = {}) {
     throw badRequest('本网关已关闭 web_search（tools.webSearch=false），/v1/tools/search 不可用', 'tools', 'tool_disabled');
   }
 
-  const searchModel = resolveSearchModelDetails(config);
+  await ensureCatalogLoaded(ctx);
+  const searchModel = resolveSearchModelDetails(config, ctx);
   const model = searchModel.id;
   const prompt = buildSearchPrompt(params);
 

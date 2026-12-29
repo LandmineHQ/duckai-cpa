@@ -41,7 +41,7 @@ import {
   parseToolCalls,
   stripToolCallText
 } from './tool-protocol.js';
-import { resolveModel, resolveReasoningEffort } from './models.js';
+import { resolveModel, resolveReasoningEffort, ensureCatalogLoaded, resolveEffectiveTier, resolvePdfMaxPages } from './models.js';
 import { guardConversation } from './context-guard.js';
 import { executeUpstreamChatTurn } from './gateway.js';
 import { normalizeToolCalls, recordHistoryOnLog } from './chat.js';
@@ -415,7 +415,8 @@ export async function handleResponses(req, res, ctx) {
     throw badRequest('Request body must be a JSON object');
   }
 
-  const resolved = resolveModel(ctx.config, body.model);
+  await ensureCatalogLoaded(ctx);
+  const resolved = resolveModel(ctx.config, body.model, { ctx });
   ctx.log.model = resolved.id;
   const ephemeralRequest = isEphemeralTitleRequest(body);
   if (ephemeralRequest) ctx.log.ephemeralRequest = true;
@@ -526,11 +527,8 @@ export async function handleResponses(req, res, ctx) {
     ctx.log.sessionMode = sessionMode;
   }  ctx.historySessionKey =
     ctx.sessionKey || (previousRecord && previousRecord.sessionKey) || ctx.conversationKey || conversationSessionKey;
-  const reasoning = resolveReasoningEffort(
-    resolved.model,
-    body.reasoning?.effort ?? body.reasoning_effort,
-    { param: 'reasoning.effort' }
-  );
+  const rawReasoningRequested = body.reasoning?.effort ?? body.reasoning_effort;
+  resolveReasoningEffort(resolved.model, rawReasoningRequested, { param: 'reasoning.effort' });
   const flags = resolveToolFlags(ctx.config, resolved.model, body);
   // v2.44：客户端工具（Responses 形状自动归一化）。
   // v2.66：统一工具集解析 —— `tools` 省略时继承上一轮（含 previous_response_id 链/会话状态），
@@ -561,7 +559,7 @@ export async function handleResponses(req, res, ctx) {
     ]);
   }
 
-  const pdfSpillConfig = ctx.config?.context?.pdfSpill || {};
+  let pdfSpillConfig = ctx.config?.context?.pdfSpill || {};
   const reusablePrefixCheck = canReuseUpstreamPrefix({
     previousRecord: manualCompaction ? null : previousRecord,
     toolsHash,
@@ -637,6 +635,13 @@ export async function handleResponses(req, res, ctx) {
       ctx.config?.duck?.allowPaidModels === true && (resolved.paid === true || resolved.model?.paid === true);
     await ctx.selectIdentity({ paidModel });
   }
+  const effectiveTier = resolveEffectiveTier(ctx);
+  const reasoning = resolveReasoningEffort(resolved.model, rawReasoningRequested, {
+    param: 'reasoning.effort',
+    tier: effectiveTier
+  });
+  const resolvedPdfMaxPages = resolvePdfMaxPages(ctx.config, ctx, effectiveTier);
+  pdfSpillConfig = { ...(ctx.config?.context?.pdfSpill || {}), maxPages: resolvedPdfMaxPages };
 
   const assembled = await assembleContextMessages({
     kind: 'responses',
@@ -1784,7 +1789,7 @@ function recordToResponseObject(record) {
   return makeResponseObject({
     id: record.id,
     createdAt,
-    model: record.model || 'gpt-6-luna',
+    model: record.model || undefined,
     status: 'completed',
     output,
     outputText: textParts.join(''),

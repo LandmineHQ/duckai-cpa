@@ -87,7 +87,7 @@ export function createImageGalleryStore({ dataDir, logger = null } = {}) {
         entry.aspectRatio || '1:1',
         entry.mood || 'none',
         entry.negativePrompt || null,
-        String(entry.model || 'gpt-6-luna'),
+        String(entry.model || ''),
         entry.modelDisplayName || null,
         entry.identityId || null,
         entry.identityLabel || null,

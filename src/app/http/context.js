@@ -116,6 +116,14 @@ export function createRequestContextFactory(deps) {
             summary = null;
           }
         }
+        const rawAuthTier = typeof summary?.authTier === 'string' ? summary.authTier.trim().toLowerCase() : '';
+        const rawSubTier = typeof summary?.subscriptionTier === 'string' ? summary.subscriptionTier.trim().toLowerCase() : '';
+        const rawTier = typeof summary?.tier === 'string' ? summary.tier.trim().toLowerCase() : '';
+        const tier =
+          (rawAuthTier && rawAuthTier !== 'free' ? rawAuthTier : null) ||
+          (rawSubTier && rawSubTier !== 'free' ? rawSubTier : null) ||
+          (rawTier && rawTier !== 'free' ? rawTier : null) ||
+          (summary?.subscribed === true ? 'plus' : rawAuthTier || rawSubTier || rawTier || 'free');
         ctx.identityRoute = {
           identityId,
           label: summary?.label ?? null,
@@ -123,6 +131,7 @@ export function createRequestContextFactory(deps) {
           strategy: routed?.strategy ?? null,
           rebound: routed?.rebound === true,
           reboundFrom: routed?.reboundFrom ?? null,
+          tier,
           paidModel
         };
         if (identityId) {

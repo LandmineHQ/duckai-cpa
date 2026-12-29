@@ -58,12 +58,45 @@ export interface Stats {
   avgLatencyMs?: number | null;
 }
 
+export interface ReasoningEffortAccessItem {
+  id: string;
+  accessTier?: string[];
+  access_tier?: string[];
+  entityHasAccess?: boolean | null;
+}
+
+export interface AttachmentLimitBucket {
+  files?: {
+    maxPerConversation?: number | null;
+    maxFileSizeMB?: number | null;
+    maxTotalFileSizeBytes?: number | null;
+    maxPagesPerFile?: number | null;
+  };
+  images?: {
+    maxPerTurn?: number | null;
+    maxPerConversation?: number | null;
+    maxInputCharsWithAttachments?: number | null;
+  };
+}
+
+export interface ModelCatalogMeta {
+  source: string;
+  fetchedAt?: number | null;
+  etag?: string | null;
+  lastError?: string | null;
+  defaultModel?: string | null;
+  newChatDefault?: { modelId: string; reasoningEffort?: string } | null;
+  attachmentLimits?: Record<string, AttachmentLimitBucket>;
+}
+
 export interface ModelInfo {
   id: string;
   owned_by?: string;
   created_by?: string;
+  provider?: string | null;
   display_name?: string;
   name?: string;
+  label?: string | null;
   paid: boolean;
   tier?: string | null;
   available: boolean;
@@ -83,6 +116,9 @@ export interface ModelInfo {
   /** 约多少轮对话后自动触发压缩。 */
   activationTargetPairCount?: number | null;
   inputCharLimit?: number | null;
+  reasoning_effort_access?: ReasoningEffortAccessItem[] | null;
+  supports_image_upload?: boolean | null;
+  supported_file_types?: string[];
 }
 
 export interface UpstreamLogItem {
@@ -126,6 +162,7 @@ export interface Overview {
   upstream: UpstreamHealth;
   stats: Stats;
   models: ModelInfo[];
+  modelCatalog?: ModelCatalogMeta;
   /** v2.24：token 消耗总览（分模型 / 分身份×模型）。 */
   tokens?: UsageResponse | null;
   /** v2.24：日志保留策略。 */
@@ -1050,12 +1087,16 @@ export interface ModelToolState {
 export interface ModelConfigItem {
   id: string;
   name: string;
+  provider?: string | null;
   tier: string | null;
   paid: boolean;
   compaction_supported: boolean;
   /** v2.29：该模型可接受的推理等级（none/minimal/low/medium/high） */
   reasoning_efforts?: string[];
   reasoning_efforts_supported?: boolean;
+  reasoning_effort_access?: ReasoningEffortAccessItem[] | null;
+  supports_image_upload?: boolean | null;
+  supported_file_types?: string[];
   session_limit_behavior: 'summarize_and_continue' | 'new_chat';
   tools?: ModelToolState[];
   tools_supported?: string[];
@@ -1084,6 +1125,7 @@ export interface ModelConfigResponse {
     max_output_tokens: number;
     session_limit_behavior: string;
   };
+  catalog?: ModelCatalogMeta;
 }
 /* ------------------------------------------------------------------ */
 /* v2.24 token 消耗统计（/admin/api/usage 与 overview.tokens）            */

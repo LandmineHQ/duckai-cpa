@@ -1,20 +1,22 @@
 /**
  * Mock DuckClient used by the OpenAI-layer / Admin-API integration tests.
  *
- * Implements the ARCHITECTURE.md §4 contract exactly:
- *   init(), getModelCatalog(), chat(params, handlers), imageGeneration(params), health()
+ * v2.72 dynamic model catalog: no runtime import of hardcoded DUCK_MODELS from src/.
+ * Default catalog comes from the captured upstream fixture `tests/fixtures/upstream-models.json`;
+ * pass `options.catalog = []` to simulate an empty catalog (503 model_catalog_unavailable)
+ * or `options.modelsResponse` to inject arbitrary upstream models.
  *
- * Behaviour is scripted per test:
- *   mock.chatBehavior = { textDeltas, reasoningDeltas, sources, images, usage, error, ... }
- *   mock.enqueueChat({...})  → one-shot behaviour consumed by the next chat() call
- *   mock.imageBehavior = { images: [...] } | { error }
- *   mock.healthBehavior = { ok, version, challengeOk } | { error }
- *
- * Every call is recorded in `mock.calls` so tests can assert what the OpenAI layer
- * actually forwarded upstream (model / messages / reasoningEffort / tool flags).
+ * Implements the ARCHITECTURE.md §4 contract:
+ *   init(), getModelCatalog(), getModelCatalogState(), refreshModelCatalog(), chat(), imageGeneration(), health()
  */
 
-import { DUCK_MODELS } from '../../src/duck/models.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createModelCatalogStore } from '../../src/duck/models.js';
+
+const UPSTREAM_FIXTURE = JSON.parse(
+  fs.readFileSync(path.join(import.meta.dirname, '..', 'fixtures', 'upstream-models.json'), 'utf8')
+);
 
 /** 1x1 transparent PNG — valid base64 that decodes to real PNG magic bytes. */
 export const PNG_1X1_B64 =
@@ -66,19 +68,33 @@ export class MockDuckClient {
       chat: [],
       imageGeneration: [],
       health: 0,
-      summarize: []
+      summarize: [],
+      summarizeNative: [],
+      refreshModelCatalog: 0
     };
-    /** RPS 队列测试用：并发/开始时间观测。 */
     this.inFlight = 0;
     this.maxInFlight = 0;
     this.chatStarts = [];
     this.imageStarts = [];
     this._active = 0;
-    this.catalog =
-      options.catalog ??
-      DUCK_MODELS.map((model) => ({ ...model, id: model.model }));
+
+    this.modelCatalog = createModelCatalogStore({ logger: null });
+    if (options.catalog !== undefined) {
+      // Explicit array (including [] for empty-catalog 503 tests).
+      this.modelCatalog.setSnapshot({ models: options.catalog }, { source: 'injected', persist: false });
+    } else if (options.modelsResponse !== undefined) {
+      this.modelCatalog.setSnapshot(options.modelsResponse, { source: 'upstream', persist: false });
+    } else if (options.emptyCatalog === true) {
+      // Leave empty (no snapshot).
+    } else {
+      this.modelCatalog.setSnapshot(UPSTREAM_FIXTURE, { source: 'upstream', persist: false });
+    }
+    this.modelsResponse = options.modelsResponse ?? UPSTREAM_FIXTURE;
+    this.modelsError = options.modelsError || null;
+    this.modelsRefreshDelayMs = Number(options.modelsRefreshDelayMs) || 0;
+    this.modelsEtag = options.modelsEtag || 'W/"mock-etag-1"';
+
     this.chatBehavior = defaultChatBehavior(options.chat);
-    // v2.11：compact 摘要（ctx.callUpstream → client.summarizeMessages）
     this.summarizeBehavior = {
       text: '- 摘要：用户目标与已确认事实（mock）',
       model: 'gpt-6-luna',
@@ -88,6 +104,7 @@ export class MockDuckClient {
     };
     this._summarizeQueue = [];
     this._queue = [];
+    this.summarizeNativeError = options.summarizeNativeError || null;
     this.imageBehavior = {
       images: [
         { b64: PNG_1X1_B64, format: 'png', width: 1024, height: 1024, modelDisplayName: 'GPT Image 2' }
@@ -105,7 +122,6 @@ export class MockDuckClient {
     this.initResult = options.init ?? { ok: true, version: this.healthBehavior.version };
   }
 
-  /** Reset concurrency observations (not behaviours). */
   resetObservations() {
     this.inFlight = 0;
     this.maxInFlight = 0;
@@ -126,14 +142,38 @@ export class MockDuckClient {
     this.inFlight = this._active;
   }
 
-
   async init() {
     this.calls.init += 1;
     return this.initResult;
   }
 
   getModelCatalog() {
-    return this.catalog;
+    return this.modelCatalog.getModels();
+  }
+
+  getModelCatalogState() {
+    return this.modelCatalog.getSnapshot();
+  }
+
+  async refreshModelCatalog(options = {}) {
+    this.calls.refreshModelCatalog += 1;
+    if (this.modelsRefreshDelayMs > 0) await sleep(this.modelsRefreshDelayMs);
+    if (this.modelsError) {
+      this.modelCatalog.recordFetchFailure(this.modelsError);
+      return { ok: false, error: String(this.modelsError?.message || this.modelsError), snapshot: this.modelCatalog.getSnapshot() };
+    }
+    if (options.etag && options.etag === this.modelsEtag) {
+      this.modelCatalog.touchNotModified({ etag: this.modelsEtag, fetchedAt: Date.now() });
+      return { ok: true, notModified: true, snapshot: this.modelCatalog.getSnapshot() };
+    }
+    this.modelCatalog.setSnapshot(this.modelsResponse, {
+      source: 'upstream',
+      etag: this.modelsEtag,
+      fetchedAt: Date.now(),
+      persist: false
+    });
+    if (options.force) this.modelCatalog.clearSummarizeUnsupported();
+    return { ok: true, notModified: false, snapshot: this.modelCatalog.getSnapshot() };
   }
 
   async health() {
@@ -142,22 +182,34 @@ export class MockDuckClient {
     return this.healthBehavior;
   }
 
-  /** Queue a one-shot chat behaviour. */
   enqueueChat(behavior) {
     this._queue.push(behavior);
     return this;
   }
 
-  /** Resolve the behaviour for one chat call (one-shot queue first, then default). */
   _takeChatBehavior() {
     const queued = this._queue.shift();
     return queued ? defaultChatBehavior(queued) : this.chatBehavior;
   }
 
-  /** Queue a one-shot summarize behaviour. */
   enqueueSummarize(behavior) {
     this._summarizeQueue.push(behavior);
     return this;
+  }
+
+  async summarizeNative(request = {}) {
+    this.calls.summarizeNative.push({ request, at: Date.now() });
+    if (this.summarizeNativeError) throw this.summarizeNativeError;
+    const queued = this._summarizeQueue.shift();
+    const behavior = queued ? { ...this.summarizeBehavior, ...queued } : this.summarizeBehavior;
+    if (behavior.error) throw behavior.error;
+    return {
+      ok: true,
+      text: behavior.text,
+      version: 1,
+      coveredPairCount: Math.floor((request.messages?.length || 0) / 2),
+      fixedCostWindowUsage: null
+    };
   }
 
   async summarizeMessages(request = {}) {
@@ -185,8 +237,6 @@ export class MockDuckClient {
     this.chatStarts.push(startedAt);
     this._enter(startedAt);
     try {
-      // v2.70：/v1/images/* 走 chat + imageEndpoint:true；测试里 imageBehavior 也要能驱动这条路径。
-      // 注意不能用 imageGeneration:true 判剢——/v1/chat/completions 带 image_generation 工具时也会置位。
       const isImageEndpoint = params.imageEndpoint === true;
       const queued = this._queue.length ? defaultChatBehavior(this._queue.shift()) : null;
       const behavior =
@@ -230,7 +280,6 @@ export class MockDuckClient {
       for (const image of behavior.images || []) {
         await emit(() => handlers.onImage?.(image));
       }
-      // v2.70：partial-image 预览帧（/v1/images/* 的 stream:true）
       for (const partial of behavior.partialImages || []) {
         await emit(() => handlers.onEvent?.({ type: 'image-partial', ...partial }));
       }

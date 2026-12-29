@@ -1,7 +1,7 @@
 # AGENTS.md — duckai-cpa 项目指南（面向后续开发者与协作者）
 
 > 本文件是 **项目级** 约定。优先级：用户即时指令 > 本文件。
-> 最后更新：2026-11-06（v2.63）。改代码前先读本文件相应章节。
+> 最后更新：2026-12-30（v2.72）。改代码前先读本文件相应章节。
 
 ## 1. 项目是什么
 
@@ -56,12 +56,12 @@ src/duck/            duck.ai 协议层（唯一允许直接访问上游的地方
   challenge.js       x-vqd-hash-1 挑战（页面仿真 jsdom 执行 + 滚动挑战 lease/mutex）
   sse.js             SSE 解析（role/state 白名单；reasoning done.summaryText 不得当增量）
   index.js           DuckClient：chat/image/compact、strictProtocol、continuation 续传、durableStream
-  models.js          静态模型目录 + capabilities（★ 模型列表真实来源见 docs/MODEL-CATALOG-SOURCE.md）
+  models.js          动态模型目录引擎（上游 GET /duckchat/v1/models + SQLite meta 缓存 + attachmentLimits / reasoningEffortAccess；无静态表）
   identity.js        data/identity.json 持久身份（journeyId/指纹/deviceId/官方恢复码引用）
   identity-pool.js   匿名分身池 data/identity-pool.json（每身份 rps=1 队列、hash 路由、订阅绑定）
   sync-client.js     DuckDuckGo Sync 客户端（login/keys/devices/signup/account_info JWE）
   pairing.js         Sync 配对状态机（host/scanner、continuation 消息、恢复码交换）
-  compact.js         压缩语义（白名单、pair/activation、markers、原生 /summarize）
+  compact.js         压缩语义（无内置白名单：pair/activation、markers、原生 /summarize 404 自学习）
   proxy.js           HTTP/HTTPS/SOCKS 代理（undici ProxyAgent / socks Agent）
   contract.js        上游 `/duckchat/v1/chat` 请求体/头严格校验（★ toolChoice 允许 GenerateImage/WebSearch）
 src/web-tools/       DeepSeek 兼容的 /v1/tools/* 实现（v2.71）
@@ -115,16 +115,19 @@ data/                运行时数据（不入库；含敏感文件）
   429 `queue_full`/`queue_timeout` + `Retry-After`。
 - **身份稳定性**：`data/identity.json` 的 journeyId/fingerprint 不得漂移；池内身份轮换必须用户显式触发。
 - **重试/重新生成**：会话历史截断到目标 user 消息后重发；错误消息可重试。
-- **模型目录**：免费/付费分档；付费模型默认 `allowPaidModels=false` → 403 `model_requires_subscription`。
-  **目录是内置静态表**（`src/duck/models.js`），duck.ai 无 `/models` 端点、无定时刷新；
-  `/duckchat/v1/capabilities` 只在启动与手动刷新时读（仅 flags/实验）。
+- **模型目录（v2.72）**：**零硬编码模型表**（无静态模型/免费付费列表/内置别名/每模型 token 表）。唯一目录来源是上游 **`GET /duckchat/v1/models`**（无需 VQD 挑战，带 `etag` + `cache-control: private, max-age=900`，返回 `models[]` / `attachmentLimits` / `newChatDefault`）。
+  - `src/duck/models.js#ModelCatalogStore` 将快照与原生摘要自学习状态持久化到 SQLite `meta`（`model_catalog.snapshot`、`model_catalog.summarize_unsupported`）；
+  - 启动初始化 + 后台周期刷新（`config.models.catalog.refreshIntervalMs` 默认 15 分钟，`If-None-Match` 304 复用）+ 空目录懒刷新（15s 冷却）+ 手动 `POST /admin/api/models/refresh`；
+  - **冷启动无缓存且上游不可达**：`/v1/models` 返回空数组（`catalog_source: "empty"`），所有需要模型解析的端点在 `ensureCatalogLoaded` 后仍为空时返回 **HTTP 503 `model_catalog_unavailable`**，绝不回退到过期硬编码模型；
+  - 免费/付费分档完全由上游 `accessTier[]` 推导（`paid = !accessTier.includes('free')`）；默认 `allowPaidModels=false` → 付费模型返回 403 `model_requires_subscription`；
+  - `config.duck.defaultModel` 默认 `null`（跟随 `newChatDefault.modelId` → 首个免费 → 首个模型）；`config.models.aliases` 默认 `{}`；
+  - 请求侧按路由身份 tier（`free`/`plus`/`pro`/`internal`）按 `reasoningEffortAccess` 过滤/降级 `reasoning_effort`；PDF 页数上限由 `attachmentLimits[tier].files.maxPagesPerFile` 动态推导（显式 `config.context.pdfSpill.maxPages` 优先）。
 - **工具策略**（v2.22–v2.23）：只能开关上游支持的 tool（`web_search` / `image_generation`）；
   不可用 tool 默认**静默清理**（`config.models.tools.dropUnsupported=true`），设为 `false` 时才 400
   （`unsupported_tool` / `tool_not_supported` / `tool_disabled`）。OpenAI `tools[].function` 由 **client 工具桥**支持
   （v2.44，网关不执行、不接入外部工具；见下）。模型配置页是**防抖自动保存**（无保存按钮）、
   每个参数可单独重置，底部「危险 / 高级操作」卡片放静默清理开关与「重置全部模型配置」。
-- **压缩**：只对白名单模型自动压缩；触发按 pair / `activationTargetPairCount`（不按字符）；
-  `gpt-6-luna` 等不自动压缩（会话上限时只能新会话，见 `docs/CONTEXT-TOKENS.md`）。
+- **压缩（v2.72 去白名单自学习）**：无内置模型白名单/上下文 token 映射表；纯文本历史对原生 `/summarize` 默认乐观尝试，若遇 HTTP 404 或 `ERR_MODEL_UNAVAILABLE` 自动回退 chat 摘要并把该模型记入 SQLite `model_catalog.summarize_unsupported`（24h TTL；手动 `POST /admin/api/models/refresh` 清空重学），此前该模型标记 `compactionSupported=false`。触发按 pair / `activationTargetPairCount`（不按字符）；会话上限仍按客户端压缩约定返回 409 提示。
   **v2.71**：含图历史**绝不**走原生 `/summarize`（它只接受 `{role,text}`），改为把完整历史 + 原图渲染成
   `conversation-context.pdf`（`strictImages`，≤15 页）作为 `files` 发 chat；任一图片未能嵌入 → 502
   `summary_image_incomplete`，超页 → 413 `summary_pdf_capacity_exceeded`，均不落库、不降级成文本占位。
@@ -380,7 +383,7 @@ data/                运行时数据（不入库；含敏感文件）
 
 ### 压缩
 
-- 白名单 9 个模型；`gpt-6-luna` 不做自动压缩。
+- v2.72 去白名单：默认乐观支持自动压缩；原生 `/summarize` 404/`ERR_MODEL_UNAVAILABLE` 自动回退 chat 并持久化自学习（`model_catalog.summarize_unsupported`）；含图历史始终走 PDF 摘要。
 - 触发：`activationTargetPairCount`（>0）否则 `activePairs-covered>=4 && activePairs>=4`。
 - 摘要结构：`coveredMessageCount / anchorIndex / anchorMessageId / trigger / savedChars / tokenThreshold`；
   编辑/清除走 `PATCH/DELETE /admin/api/test/sessions/:id/summary`。

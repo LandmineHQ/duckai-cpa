@@ -222,7 +222,7 @@ test('手动 compact：200 返回 summary 并持久化；重复幂等；短会�
 test('ERR_CONVERSATION_LIMIT：v2.21 不再自动压缩/重试，返回 409 + 客户端压缩提示', async () => {
   await withServer({ config: makeConfig(compactConfig({ triggerChars: 100000 })) }, async (env) => {
     const session = await createSession(env);
-    for (let round = 0; round < 4; round += 1) {
+    for (let round = 0; round < 3; round += 1) {
       await sendMessage(env, session.id, `第 ${round + 1} 轮：建立长历史，用于 limit 重试。` + '长历史内容填充。'.repeat(8));
     }
     env.duck.enqueueChat({

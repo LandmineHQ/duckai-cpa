@@ -1,18 +1,48 @@
-# duck.ai 模型目录：获取方式与参数（源码分析，v2.19）
+# duck.ai 动态模型目录：上游 `GET /duckchat/v1/models` 与网关架构（v2.72）
 
-> 结论先行：**duck.ai 的模型列表不是从前端硬编码的完整数组拿的**，页面通过 bootstrap
-> `GET /duckchat/v1/capabilities` 获取 flag/实验配置，再结合内置的模型元数据与订阅档位
-> （free / Plus（plus）/ Pro）在 `useModelCatalog`（bundle 内 hook）里组装出
-> `availableModels / plusModels / proModels / completeListOfModels / deprecatedModels`。
-> 每个模型对象携带 `model`、`modelName`、`modelVariant`、`modelType`、`inputCharLimit`、
-> `inputImageSupport`、`toolChoice`、推理档位等字段。
->
-> ⚠️ 本文证据来自 `recon/entry.duckai.2d2656b1fcd20ced62d9.js`（下称 bundle）静态分析 +
-> 真实抓包；bundle 偏移仅供参考（压缩产物）。
+> 结论先行：duck.ai 提供了官方模型目录接口 **`GET https://duck.ai/duckchat/v1/models`**，返回当前全部可用模型、附件限制与默认聊天模型。v2.72 起网关彻底移除 `src/duck/models.js` 和 `src/openai/models.js` 中的静态模型表、免费/付费 ID 集合、压缩白名单、内置别名与每模型 token 映射，改为从该接口动态获取并在 SQLite 持久化缓存。
 
-## 1. 模型列表如何获取
+## 1. 上游端点实测契约（v2.72）
 
-### 1.1 Bootstrap：`GET /duckchat/v1/capabilities`
+通过本地代理（`http://127.0.0.1:10808`）对 `GET https://duck.ai/duckchat/v1/models` 实测确认：
+
+- **HTTP 200 JSON**，无需 `x-vqd-hash-1` 挑战头，也不触发挑战轮换；
+- 响应头携带 `cache-control: private, max-age=900` 与 `etag`，支持 `If-None-Match` 条件请求返回 `304 Not Modified`；
+- 顶层字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `models[]` | 当前模型数组（实测 10 个：`gpt-6.1-terra`、`gpt-6-luna`、`gpt-5.4-mini`、`gpt-6.2-sol`、`claude-sonnet-5-5`、`claude-haiku-5-5`、`claude-opus-5-5`、`mistral-small-2603`、`tinfoil/gpt-oss-120b`、`tinfoil/gemma4-31b`） |
+| `attachmentLimits` | 按 `free` / `plus` / `pro` 分档的 `files`（`maxPerConversation`、`maxFileSizeMB`、`maxTotalFileSizeBytes`、`maxPagesPerFile`：free=15 / plus=35 / pro=50）与 `images`（`maxPerTurn`、`maxPerConversation`、`maxInputCharsWithAttachments`）限额 |
+| `newChatDefault` | 默认新会话模型与推理档位，实测为 `{ modelId: "gpt-6-luna", reasoningEffort: "none" }` |
+
+每个模型对象的关键字段：
+
+- `id` / `provider` / `name` / `modelShortName` / `modelName` / `modelVariant` / `settingId` / `label`；
+- `accessTier[]`：`free` / `plus` / `pro` / `internal` 档位数组（`paid = !accessTier.includes('free')`，主档位按 `free > plus > pro > internal > accessTier[0]` 推导）；
+- `supportedTools[]`：上游工具名（`WebSearch` → `web_search`、`GenerateImage` → `image_generation`）；
+- `supportedReasoningEffort[]` 与 `reasoningEffortAccess[]`：每档推理能力及按 `accessTier` 授权的可用档位；
+- `supportsImageUpload`、`supportedFileTypes`、`assistantPrefillUnsupported`、`entityHasAccess`。
+
+## 2. 网关动态目录与缓存架构（v2.72）
+
+- **唯一数据源**：`src/duck/models.js#ModelCatalogStore` 负责归一化上游 payload；无任何静态兜底模型表。
+- **SQLite 持久化**：快照与原生摘要自学习结果写入 `data/duckai.db` 的 `meta` 表：
+  - `model_catalog.snapshot`：上游模型列表、`attachmentLimits`、`newChatDefault`、`etag`、`fetchedAt`；
+  - `model_catalog.summarize_unsupported`：原生 `/duckchat/v1/summarize` 遇到 `404 ERR_MODEL_UNAVAILABLE` 后自动拉黑的模型（24h TTL，手动 `POST /admin/api/models/refresh` 时清空重学）。
+- **刷新策略**：启动初始化加载 SQLite 缓存并触发上游刷新；后台周期刷新默认 15 分钟（`config.models.catalog.refreshIntervalMs=900000`）；TTL 到期走 `If-None-Match` 复用 `304`；并发刷新单飞去重；空目录时懒刷新带 15s 冷却；支持 `POST /admin/api/models/refresh` 手动强制刷新。
+- **冷启动无缓存契约**：无 SQLite 缓存且上游不可达时，`/v1/models` 返回空数组且 `catalog_source: "empty"`；所有依赖模型解析的端点返回 **HTTP 503 `model_catalog_unavailable`**，绝不回退到过期硬编码模型。
+- **默认模型与别名**：`config.duck.defaultModel` 默认 `null`，自动跟随 `newChatDefault.modelId` → 首个免费模型 → 首个模型；`config.models.aliases` 默认 `{}`，不再内置硬编码别名。
+- **动态能力透出**：
+  - `/v1/models`、`/admin/api/models`、`/admin/api/models/config` 透出 `access_tier`、`reasoning_effort_access`、`supports_image_upload`、`supported_file_types`、`catalog_source`、`attachment_limits`、`new_chat_default`；
+  - 请求侧依据路由身份 tier（`free`/`plus`/`pro`/`internal`）按 `reasoningEffortAccess` 过滤/降级 `reasoning_effort`；
+  - PDF 上下文页数上限由 `attachmentLimits[tier].files.maxPagesPerFile` 动态推导（显式 `config.context.pdfSpill.maxPages` 优先）。
+
+## 3. 历史说明（v2.19 前端 bundle 静态分析）
+
+> ⚠️ 以下内容为 v2.19 阶段对旧前端 bundle（`recon/entry.duckai.2d2656b1fcd20ced62d9.js`）的静态分析记录，当时误判「bundle 不存在 `/duckchat/v1/models` 端点」；v2.72 实测已证实上游存在 `GET /duckchat/v1/models`，本小节仅作历史背景留存。
+
+### 3.1 旧版 bootstrap：`GET /duckchat/v1/capabilities`
 
 bundle @1443603 处（`KF` 函数）：
 

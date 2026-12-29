@@ -62,6 +62,20 @@ export function modelRequiresSubscription(modelId) {
   );
 }
 
+/** v2.72: upstream model catalog has not been fetched yet (cold start without cache and upstream unreachable). */
+export function modelCatalogUnavailable(detail = null) {
+  return new OpenAIError(
+    '模型目录尚未从上游拉取，请检查代理/上游连通性，或前往管理后台「模型配置」手动刷新模型列表后重试',
+    {
+      status: 503,
+      type: 'service_unavailable',
+      code: 'model_catalog_unavailable',
+      retriable: true,
+      detail
+    }
+  );
+}
+
 /** Gateway queue overflow/timeout → 429 with code + Retry-After. */
 export function queueError(error) {
   const code = error.code === 'queue_timeout' ? 'queue_timeout' : 'queue_full';

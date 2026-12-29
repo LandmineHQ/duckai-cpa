@@ -12,7 +12,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ProxyAgent } from 'undici';
 import { PROJECT_ROOT } from '../config.js';
-import { DUCK_MODELS } from '../duck/models.js';
 
 export const DEFAULT_BASE_URL = 'https://duck.ai/';
 export const DEFAULT_OUT_DIR = path.join(PROJECT_ROOT, 'recon', 'duckai-web');
@@ -25,8 +24,13 @@ const DEFAULT_UA =
 
 const SKIPPED_EXT_RE = /\.(?:png|jpe?g|gif|webp|ico|svg|avif|bmp|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|pdf|zip|map)(?:[?#].*)?$/i;
 
-const CATALOG_MODEL_IDS = DUCK_MODELS.map((m) => m.model);
-const CATALOG_MODEL_SET = new Set(CATALOG_MODEL_IDS);
+function resolveCatalogModelIds(options = {}) {
+  if (Array.isArray(options.catalogModelIds)) return options.catalogModelIds.map((m) => (typeof m === 'string' ? m : m?.model || m?.id)).filter(Boolean);
+  if (options.modelCatalog && typeof options.modelCatalog.getModels === 'function') {
+    return options.modelCatalog.getModels().map((m) => m.model || m.id).filter(Boolean);
+  }
+  return [];
+}
 
 // 识别 bundle 中常见的最新模型 ID 模式（仅扫描高置信度命名空间）
 const CANDIDATE_MODEL_RES = [
@@ -215,7 +219,9 @@ function sleep(ms) {
  * @param {string} htmlText
  * @param {Array<{ url: string, text: string }>} textAssets
  */
-export function extractContractMarkers(htmlText, textAssets = []) {
+export function extractContractMarkers(htmlText, textAssets = [], options = {}) {
+  const catalogModelIds = resolveCatalogModelIds(options);
+  const catalogModelSet = new Set(catalogModelIds);
   const versionTag = htmlText.match(/data-version-tag=["']([^"']+)["']/i)?.[1] || null;
   const versionSha = htmlText.match(/data-version-sha=["']([^"']+)["']/i)?.[1] || null;
   const legacyVersion = htmlText.match(/data-version=["']([^"']+)["']/i)?.[1] || null;
@@ -240,6 +246,7 @@ export function extractContractMarkers(htmlText, textAssets = []) {
     chatEndpoint: corpus.includes('/duckchat/v1/chat'),
     statusEndpoint: corpus.includes('/duckchat/v1/status'),
     capabilitiesEndpoint: corpus.includes('/duckchat/v1/capabilities'),
+    modelsEndpoint: corpus.includes('/duckchat/v1/models'),
     summarizeEndpoint: corpus.includes('/duckchat/v1/summarize'),
     authTokenEndpoint: corpus.includes('/duckchat/v1/auth/token'),
 
@@ -259,7 +266,7 @@ export function extractContractMarkers(htmlText, textAssets = []) {
 
   // 模型扫描
   const detectedSet = new Set();
-  for (const id of CATALOG_MODEL_IDS) {
+  for (const id of catalogModelIds) {
     if (corpus.includes(id)) detectedSet.add(id);
   }
   for (const re of CANDIDATE_MODEL_RES) {
@@ -271,13 +278,13 @@ export function extractContractMarkers(htmlText, textAssets = []) {
     }
   }
   const detectedModels = [...detectedSet].sort();
-  const unknownModels = detectedModels.filter((id) => !CATALOG_MODEL_SET.has(id));
+  const unknownModels = detectedModels.filter((id) => !catalogModelSet.has(id));
   const missingCatalogModels =
-    textAssets.length > 0 ? CATALOG_MODEL_IDS.filter((id) => !detectedSet.has(id)) : [];
+    textAssets.length > 0 && catalogModelIds.length > 0 ? catalogModelIds.filter((id) => !detectedSet.has(id)) : [];
 
   return {
     ...markers,
-    catalogCount: CATALOG_MODEL_IDS.length,
+    catalogCount: catalogModelIds.length,
     detectedModels,
     unknownModels,
     missingCatalogModels
@@ -404,7 +411,7 @@ export async function takeSnapshot(options = {}, mode = {}) {
     if (options.delayMs) await sleep(options.delayMs);
   }
 
-  const markers = extractContractMarkers(htmlText, textAssets);
+  const markers = extractContractMarkers(htmlText, textAssets, options);
   const version =
     markers.versionTag && markers.versionSha
       ? `${markers.versionTag}-${markers.versionSha}`
@@ -469,7 +476,7 @@ export async function loadManifest(outDir = DEFAULT_OUT_DIR, manifestPath = null
   }
 }
 
-export async function getReconStatus({ outDir = DEFAULT_OUT_DIR, manifestPath = null } = {}) {
+export async function getReconStatus({ outDir = DEFAULT_OUT_DIR, manifestPath = null, modelCatalog = null } = {}) {
   const manifest = await loadManifest(outDir, manifestPath);
   if (!manifest) {
     return {
@@ -483,7 +490,7 @@ export async function getReconStatus({ outDir = DEFAULT_OUT_DIR, manifestPath = 
       markers: null,
       assetCount: 0,
       totalBytes: 0,
-      catalogCount: CATALOG_MODEL_IDS.length
+      catalogCount: resolveCatalogModelIds({ modelCatalog }).length
     };
   }
   return {
@@ -504,7 +511,7 @@ export async function getReconStatus({ outDir = DEFAULT_OUT_DIR, manifestPath = 
     markers: manifest.markers || null,
     assetCount: Array.isArray(manifest.assets) ? manifest.assets.length : 0,
     totalBytes: manifest.totalBytes || 0,
-    catalogCount: CATALOG_MODEL_IDS.length
+    catalogCount: resolveCatalogModelIds({ modelCatalog }).length
   };
 }
 
@@ -516,6 +523,7 @@ const COMPARED_MARKER_KEYS = [
   'chatEndpoint',
   'statusEndpoint',
   'capabilitiesEndpoint',
+  'modelsEndpoint',
   'summarizeEndpoint',
   'authTokenEndpoint',
   'vqdChallengeHeader',

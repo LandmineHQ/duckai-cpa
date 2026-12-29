@@ -17,7 +17,10 @@ import {
   resolveReasoningEffort,
   parseTools,
   modelSupportsTool,
-  getModelToolPolicy
+  getModelToolPolicy,
+  ensureCatalogLoaded,
+  resolveEffectiveTier,
+  resolvePdfMaxPages
 } from './models.js';
 import {
   badRequest,
@@ -972,7 +975,8 @@ export async function handleChatCompletions(req, res, ctx) {
     throw badRequest('Request body must be a JSON object');
   }
 
-  const resolved = resolveModel(ctx.config, body.model);
+  await ensureCatalogLoaded(ctx);
+  const resolved = resolveModel(ctx.config, body.model, { ctx });
   ctx.log.model = resolved.id;
   const ephemeralRequest = isEphemeralTitleRequest(body);
   if (ephemeralRequest) ctx.log.ephemeralRequest = true;
@@ -1051,7 +1055,9 @@ export async function handleChatCompletions(req, res, ctx) {
       ctx.log.sessionMode = sessionMode;
     }
   }
-  const reasoning = resolveReasoningEffort(resolved.model, body.reasoning_effort ?? body.reasoning?.effort);
+  const rawReasoningRequested = body.reasoning_effort ?? body.reasoning?.effort;
+  // 先做语法与范围校验（非法枚举直接 400），选中身份后再按身份 tier 过滤/降级。
+  resolveReasoningEffort(resolved.model, rawReasoningRequested);
   const flags = resolveToolFlags(ctx.config, resolved.model, body);
   if (flags.dropped && flags.dropped.length) ctx.log.droppedTools = flags.dropped;
   // v2.66：客户端工具集在拿到 storedConversation 之后统一解析（见下）。
@@ -1068,6 +1074,8 @@ export async function handleChatCompletions(req, res, ctx) {
       ctx.config?.duck?.allowPaidModels === true && (resolved.paid === true || resolved.model?.paid === true);
     await ctx.selectIdentity({ paidModel });
   }
+  const effectiveTier = resolveEffectiveTier(ctx);
+  const reasoning = resolveReasoningEffort(resolved.model, rawReasoningRequested, { tier: effectiveTier });
   // v2.47：服务端会话模式。默认 stateless；需要显式开启（config conversations.mode=server，
   // 或请求头 X-Conversation-Mode: server / X-Conversation-Delta: true）。
   const headerMode = String(ctx.req?.headers?.['x-conversation-mode'] || '').toLowerCase();
@@ -1159,7 +1167,8 @@ export async function handleChatCompletions(req, res, ctx) {
     };
     ctx.log.compacted = true;
   }
-  const pdfSpillConfig = ctx.config?.context?.pdfSpill || {};
+  const resolvedPdfMaxPages = resolvePdfMaxPages(ctx.config, ctx, effectiveTier);
+  const pdfSpillConfig = { ...(ctx.config?.context?.pdfSpill || {}), maxPages: resolvedPdfMaxPages };
   const pdfInputLimit = Number(pdfSpillConfig.inputCharLimit) || 20000;
   const pdfScope = pdfScopeKey({
     kind: 'chat',
@@ -1226,7 +1235,9 @@ export async function handleChatCompletions(req, res, ctx) {
       const triggerEval = evaluateCompactionTrigger({
         config: ctx.config,
         messages: split.uncovered,
-        model: resolved
+        model: resolved,
+        modelCatalog: ctx.modelCatalog || ctx.duck?.modelCatalog || null,
+        client: ctx.duck || null
       });
       if (triggerEval.should) {
         try {

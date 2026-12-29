@@ -79,6 +79,11 @@ function makeRoutes(chatResponder) {
   routes.set('/duckchat/v1/capabilities', () =>
     textResponse('{"accessLevel":"public","flags":{},"experimentEnrollments":[]}')
   );
+  routes.set('/duckchat/v1/models', () =>
+    textResponse(fs.readFileSync(path.join(FIXTURE_DIR, 'upstream-models.json'), 'utf8'), {
+      headers: { etag: 'W/"fixture-etag-1"' }
+    })
+  );
   routes.set('/duckchat/v1/chat', chatResponder);
   return (call, calls) => {
     const responder = routes.get(call.pathname);
@@ -133,7 +138,7 @@ test('init(): 首页版本 + /status 挑战求解 + capabilities', async () => {
     assert.equal(health.upstreamStatus, '0');
 
     const initPaths = mock.calls.map((call) => call.pathname);
-    assert.deepEqual([...initPaths].sort(), ['/', '/duckchat/v1/capabilities', '/duckchat/v1/status'].sort());
+    assert.deepEqual([...initPaths].sort(), ['/', '/duckchat/v1/capabilities', '/duckchat/v1/models', '/duckchat/v1/status'].sort());
     assert.equal(chatCalls(mock.calls).length, 0, 'init must not POST /chat');
 
     const catalog = client.getModelCatalog();

@@ -9,7 +9,13 @@
  *   - 命中缓存但无历史链（例如画廊手工生成的第一张）→ 用「原始提示词 + assistant generated-image」补前缀；
  *   - 未命中缓存 → 新会话，参考图按 user 上传图（PNG ≤512）发送。
  */
-import { resolveModel, modelSupportsTool, getStaticCatalog, isModelAvailable } from './models.js';
+import {
+  resolveModel,
+  modelSupportsTool,
+  getCatalog,
+  isModelAvailable,
+  ensureCatalogLoaded
+} from './models.js';
 import { badRequest, genId, nowSec, notFound, OpenAIError } from './errors.js';
 import { detectImageFormat, imageDataUri, imageMimeType, normalizeFormat } from '../duck/image-format.js';
 import { imagePixelSize, toUpstreamPngDataUrl } from '../duck/image-convert.js';
@@ -35,9 +41,9 @@ const SSE_COMPLETED_EVENT = { generation: 'image_generation.completed', edit: 'i
  * @param {Record<string, any>} config
  * @returns {string[]}
  */
-export function listImageGenerationModelIds(config) {
-  return getStaticCatalog()
-    .filter((entry) => modelSupportsTool(entry, 'image_generation') && isModelAvailable(config, entry))
+export function listImageGenerationModelIds(config, ctx = null) {
+  return getCatalog(ctx)
+    .filter((entry) => modelSupportsTool(entry, 'image_generation') && isModelAvailable(config, entry, ctx))
     .map((entry) => entry.id);
 }
 
@@ -511,7 +517,7 @@ function buildUpstreamMessages({ composedPrompt, target, referenceImages }) {
 
 async function selectImageIdentity(ctx, { model, chainKey }) {
   if (typeof ctx.selectIdentity !== 'function') return;
-  const resolved = resolveModel(ctx.config, model);
+  const resolved = resolveModel(ctx.config, model, { ctx });
   const paidModel =
     ctx.config?.duck?.allowPaidModels === true && (resolved.paid === true || resolved.model?.paid === true);
   // 同一编辑链固定使用同一身份：generated-image 回放要求身份一致（否则上游会重新审核/400）。
@@ -640,9 +646,10 @@ export async function handleImagesRequest(ctx, kind, assets = {}) {
   }
 
   const params = parseImagesParams(ctx.body || {});
-  const resolved = resolveModel(ctx.config, ctx.body?.model);
+  await ensureCatalogLoaded(ctx);
+  const resolved = resolveModel(ctx.config, ctx.body?.model, { ctx });
   if (!modelSupportsTool(resolved.model, 'image_generation')) {
-    const available = listImageGenerationModelIds(ctx.config);
+    const available = listImageGenerationModelIds(ctx.config, ctx);
     const suffix = available.length
       ? ` Available image-generation models: ${available.join(', ')}`
       : ' No image-generation model is currently available; enable duck.allowPaidModels or pick a model whose catalog entry supports image_generation.';

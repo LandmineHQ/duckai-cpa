@@ -121,7 +121,7 @@ test('模型不支持生图：400 model_not_supported，只列出当前配置可
   await withServer({ duck, config: makeConfig({ ...ADMIN }) }, async ({ baseUrl }) => {
     const res = await v1Request(baseUrl, '/v1/images/generations', {
       method: 'POST',
-      body: { model: 'claude-haiku-4-5', prompt: 'x' }
+      body: { model: 'tinfoil/gpt-oss-120b', prompt: 'x' }
     });
     assert.equal(res.status, 400, res.text.slice(0, 300));
     assert.equal(res.json.error.code, 'model_not_supported');
@@ -133,7 +133,7 @@ test('模型不支持生图：400 model_not_supported，只列出当前配置可
     assert.ok(listIndex > 0, `message must list available models: ${message}`);
     const available = message.slice(listIndex + listMarker.length).split(',').map((id) => id.trim());
     // 付费开关关闭：只提示免费生图模型
-    assert.deepEqual(available, ['gpt-6-luna', 'gpt-5.4-mini']);
+    assert.deepEqual(available, ['gpt-6-luna', 'gpt-5.4-mini', 'claude-haiku-5-5']);
     assert.equal(duck.calls.imageGeneration.length, 0);
   });
 });
@@ -154,11 +154,12 @@ test('模型不支持生图（allowPaidModels=true）：提示包含付费生图
     assert.ok(listIndex > 0, `message must list available models: ${message}`);
     const available = message.slice(listIndex + listMarker.length).split(',').map((id) => id.trim());
     assert.deepEqual(available, [
+      'gpt-6.1-terra',
       'gpt-6-luna',
       'gpt-5.4-mini',
-      'gpt-5.6-terra',
-      'gpt-5.6-sol',
+      'gpt-6.2-sol',
       'claude-sonnet-5-5',
+      'claude-haiku-5-5',
       'claude-opus-5-5'
     ]);
     assert.equal(duck.calls.imageGeneration.length, 0);

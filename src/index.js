@@ -11,7 +11,7 @@
  */
 
 import { DuckClient, DuckError } from './duck/index.js';
-import { DUCK_MODELS } from './duck/models.js';
+import { createModelCatalogStore } from './duck/models.js';
 import { loadConfig } from './config.js';
 import { createStore } from './store.js';
 import { createLogger } from './logger.js';
@@ -21,7 +21,7 @@ import { createServer, getPackageMeta, getServiceVersion } from './http/server.j
 const logger = createLogger({ level: 'info' });
 
 /** Placeholder DuckClient used when the real one cannot be initialized. */
-function createUnavailableDuck(initError) {
+function createUnavailableDuck(initError, modelCatalog = null) {
   const unavailable = () => {
     throw new DuckError('Duck.ai upstream client is not available (initialization failed)', {
       status: 502,
@@ -32,8 +32,21 @@ function createUnavailableDuck(initError) {
   };
   return {
     async init() {},
+    modelCatalog,
     getModelCatalog() {
-      return DUCK_MODELS.map((model) => ({ ...model }));
+      return modelCatalog && typeof modelCatalog.getModels === 'function' ? modelCatalog.getModels() : [];
+    },
+    getModelCatalogState() {
+      return modelCatalog && typeof modelCatalog.getSnapshot === 'function'
+        ? modelCatalog.getSnapshot()
+        : { source: 'empty', models: [], attachmentLimits: {}, newChatDefault: null };
+    },
+    async refreshModelCatalog() {
+      return {
+        ok: false,
+        error: 'DuckClient initialization failed',
+        snapshot: this.getModelCatalogState()
+      };
     },
     async chat() {
       unavailable();
@@ -88,6 +101,10 @@ async function main() {
     logger
   });
   await store.init();
+
+  // v2.72：动态模型目录（本地 SQLite 缓存 + 启动/定时/手动拉取上游 /duckchat/v1/models）
+  const modelCatalog = createModelCatalogStore({ dataDir: paths.dataDir, logger });
+  await modelCatalog.init();
 
   // v2: every /v1/* request requires an API key. When no keys exist (first start
   // or all revoked) create a default key, print it once and persist it.
@@ -203,6 +220,7 @@ async function main() {
           dataDir: paths.dataDir,
           config: poolConfig,
           logger,
+          modelCatalog,
           ...(proxy ? { proxyManager: proxy } : {}),
           ...(subscriptions ? { subscriptionStore: subscriptions } : {})
         });
@@ -211,6 +229,7 @@ async function main() {
           dataDir: paths.dataDir,
           config: poolConfig,
           logger,
+          modelCatalog,
           ...(proxy ? { proxyManager: proxy } : {})
         });
         await identities.init();
@@ -318,6 +337,8 @@ async function main() {
       identityStore: identity || undefined,
       identity: config.identity,
       durableStream: config.identity.durableStream,
+      modelCatalog,
+      modelAliases: config.models?.aliases || {},
       // v2.3 proxy: all upstream fetch calls go through the proxy manager.
       ...(proxy ? { proxyManager: proxy } : {}),
       logger
@@ -335,7 +356,7 @@ async function main() {
       'DuckClient 初始化失败：服务将以降级模式启动（/v1 对话与图片接口会返回上游错误，管理后台与配置可正常使用）',
       error
     );
-    duck = createUnavailableDuck(error);
+    duck = createUnavailableDuck(error, modelCatalog);
   }
 
   // v2.31：会话历史（SQLite，只读展示）
@@ -365,6 +386,7 @@ async function main() {
     config,
     store,
     duck,
+    modelCatalog,
     logger,
     webDir: paths.webDir,
     queue,
@@ -442,6 +464,21 @@ async function main() {
   }
 
   // v2.30：会话→身份绑定是缓存（默认 7 天未使用即失效），定期清理过期绑定
+  // v2.72：后台定时刷新动态模型目录（默认 15 分钟；0 = 关闭）
+  let modelsRefreshTimer = null;
+  const modelsRefreshIntervalMs = Number(config.models?.catalog?.refreshIntervalMs ?? 900000);
+  if (Number.isFinite(modelsRefreshIntervalMs) && modelsRefreshIntervalMs >= 60000) {
+    modelsRefreshTimer = setInterval(() => {
+      void (typeof duck?.refreshModelCatalog === 'function'
+        ? duck.refreshModelCatalog({ force: false })
+        : modelCatalog.init()
+      ).catch((error) => {
+        logger.warn('[model-catalog] 定时刷新失败', { error: error?.message || String(error) });
+      });
+    }, modelsRefreshIntervalMs);
+    modelsRefreshTimer.unref?.();
+  }
+
   let responsesSweepTimer = null;
   if (responsesStore && typeof responsesStore.prune === 'function') {
     responsesSweepTimer = setInterval(() => {
@@ -571,6 +608,10 @@ async function main() {
 
   let shuttingDown = false;
   const shutdown = async (signal) => {
+    if (modelsRefreshTimer) {
+      clearInterval(modelsRefreshTimer);
+      modelsRefreshTimer = null;
+    }
     if (subscriptionRefreshTimer) {
       clearInterval(subscriptionRefreshTimer);
       subscriptionRefreshTimer = null;

@@ -80,7 +80,7 @@ test('非流式：chat.completion 结构 + 请求参数透传', async () => {
 test('模型别名与默认模型：duck- 前缀 / gpt-6 / 省略 model', async () => {
   for (const requested of ['duck-gpt-6-luna', 'gpt-6', undefined]) {
     const duck = newDuck({ textDeltas: ['ok'] });
-    await withServer({ duck, config: makeConfig({ ...ADMIN }) }, async ({ baseUrl }) => {
+    await withServer({ duck, config: makeConfig({ ...ADMIN, models: { aliases: { 'gpt-6': 'gpt-6-luna' } } }) }, async ({ baseUrl }) => {
       const body = { messages: [{ role: 'user', content: 'hi' }] };
       if (requested !== undefined) body.model = requested;
       const res = await v1Request(baseUrl, '/v1/chat/completions', { method: 'POST', body });

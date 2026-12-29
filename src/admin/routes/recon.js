@@ -20,7 +20,13 @@ function resolveReconOptions(ctx) {
         : typeof ctx.proxy?.fetch === 'function'
           ? (url, init) => ctx.proxy.fetch(url, init)
           : fetch;
-  return { outDir, baseUrl, fetchImpl, tolerant: true };
+  return {
+    outDir,
+    baseUrl,
+    fetchImpl,
+    tolerant: true,
+    modelCatalog: ctx.modelCatalog || ctx.duck?.modelCatalog || null
+  };
 }
 
 export async function handleRecon(ctx, parts, method, route) {

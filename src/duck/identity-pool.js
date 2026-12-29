@@ -303,6 +303,7 @@ export class IdentityPool {
     this.duckConfig = (config && config.duck) || {};
     this.logger = options.logger || null;
     this.proxyManager = options.proxyManager || null;
+    this.modelCatalog = options.modelCatalog || config.modelCatalog || null;
     this.createRuntime = options.createRuntime || options.duckFactory || null;
     // v2.15: first-class subscription store (one subscription ↔ many identities).
     this.subscriptionStore = options.subscriptionStore || null;
@@ -1797,6 +1798,7 @@ export class IdentityPool {
           identity: identityConfig,
           durableStream: identityConfig.durableStream || this.duckConfig.durableStream,
           proxyManager: this.proxyManager,
+          ...(this.modelCatalog ? { modelCatalog: this.modelCatalog } : {}),
           logger: this.logger
         });
       }

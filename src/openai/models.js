@@ -1,63 +1,195 @@
 /**
- * Model catalog + request-side model resolution for the OpenAI-compatible layer.
+ * Dynamic model catalog + request-side model resolution for the OpenAI-compatible layer (v2.72).
  *
- * Source of truth is `src/duck/models.js` (owned by duck-protocol). The upstream
- * client may expose a richer catalog via `getModelCatalog()`; when it does we
- * normalize it, otherwise we fall back to the static catalog.
+ * Source of truth is the live upstream catalog (`GET /duckchat/v1/models`) stored in
+ * `src/duck/models.js#ModelCatalogStore` and persisted in SQLite. There is NO static fallback
+ * model list, no hardcoded free/paid ID set, and no built-in alias table.
+ *
+ * When the catalog is empty (cold start without SQLite cache and upstream unreachable),
+ * model resolution fails with HTTP 503 `model_catalog_unavailable` so the gateway never
+ * silently falls back to stale hardcoded models.
  */
 
-import { DUCK_MODELS, DEFAULT_MODEL, MODEL_ALIASES } from '../duck/models.js';
+import {
+  normalizeUpstreamModel,
+  getAllowedReasoningEfforts,
+  DEFAULT_CONTEXT_WINDOW_CHARS,
+  DEFAULT_MAX_INPUT_CHARS,
+  DEFAULT_INPUT_CHAR_LIMIT,
+  DEFAULT_MAX_OUTPUT_TOKENS
+} from '../duck/models.js';
 import { REASONING_EFFORTS } from '../config.js';
-import { badRequest, genId, modelRequiresSubscription, nowSec } from './errors.js';
-import { isCompactionSupportedModel } from './compact.js';
+import { badRequest, genId, modelCatalogUnavailable, modelRequiresSubscription, nowSec } from './errors.js';
 
 export const MODEL_CREATED_AT = 1735689600; // 2025-01-01, stable "created" for /v1/models
 export const TOOL_WEB_SEARCH = 'web_search';
 export const TOOL_IMAGE_GENERATION = 'image_generation';
+export { DEFAULT_CONTEXT_WINDOW_CHARS, DEFAULT_MAX_INPUT_CHARS, DEFAULT_MAX_OUTPUT_TOKENS };
 
-/** Free / paid (Plus/Pro) duck.ai models — v2 contract, docs/ADMIN_API_V2.md §4. */
-export const FREE_MODEL_IDS = Object.freeze([
-  'gpt-6-luna',
-  'gpt-5.4-mini',
-  'claude-haiku-4-5',
-  'mistral-small-2603',
-  'tinfoil/gpt-oss-120b',
-  'tinfoil/gemma4-31b'
-]);
+export const MODEL_CONFIG_LIMITS = Object.freeze({
+  context_window_chars: { min: 256, max: 200000, step: 100 },
+  max_input_chars: { min: 64, max: 200000, step: 100 },
+  max_output_tokens: { min: 16, max: 131072, step: 1 }
+});
+export const SESSION_LIMIT_BEHAVIORS = Object.freeze(['summarize_and_continue', 'new_chat']);
+export const TOOL_NAMES = Object.freeze(['web_search', 'image_generation']);
+const CHARS_PER_TOKEN_ESTIMATE = 3;
+const REASONING_RANK = Object.freeze({ none: 0, minimal: 1, low: 2, medium: 3, high: 4 });
+const DEFAULT_PDF_MAX_PAGES = 15;
 
-export const PAID_MODEL_IDS = Object.freeze([
-  'gpt-5.6-terra',
-  'gpt-5.6-sol',
-  'claude-sonnet-5-5',
-  'claude-opus-5-5'
-]);
+/* ------------------------------------------------------------------ */
+/* Dynamic catalog access                                              */
+/* ------------------------------------------------------------------ */
 
-export function isPaidModel(id) {
-  return PAID_MODEL_IDS.includes(String(id || ''));
+function catalogFromArg(ctx) {
+  if (!ctx) return null;
+  if (Array.isArray(ctx)) return ctx;
+  if (ctx.modelCatalog && typeof ctx.modelCatalog.getModels === 'function') {
+    return ctx.modelCatalog.getModels();
+  }
+  if (ctx.modelCatalog && Array.isArray(ctx.modelCatalog.models)) {
+    return ctx.modelCatalog.models;
+  }
+  if (typeof ctx.getModelCatalog === 'function') {
+    return ctx.getModelCatalog();
+  }
+  return null;
 }
 
-/** Model tier badge: free / plus / pro. */
-export function modelTier(id, entry = null) {
-  if (!isPaidModel(id)) return 'free';
-  const tiers = Array.isArray(entry?.tiers) ? entry.tiers : [];
+/**
+ * Get the current normalized model catalog (never falls back to a static list).
+ * Accepts a request ctx, a catalog array, or null.
+ * @param {any} [ctx]
+ * @returns {Array<Record<string, any>>}
+ */
+export function getCatalog(ctx = null) {
+  try {
+    const fromStore = catalogFromArg(ctx);
+    const modelCatalog = ctx && !Array.isArray(ctx) ? ctx.modelCatalog || ctx.duck?.modelCatalog || null : null;
+    if (Array.isArray(fromStore) && fromStore.length > 0) {
+      return fromStore.map((model) => normalizeModelEntry(model, { modelCatalog })).filter((model) => model.id);
+    }
+    // Fallback to ctx.duck.getModelCatalog() when ctx.modelCatalog was not wired.
+    if (ctx && !Array.isArray(ctx) && !ctx.modelCatalog && typeof ctx.duck?.getModelCatalog === 'function') {
+      const fromDuck = ctx.duck.getModelCatalog();
+      if (Array.isArray(fromDuck) && fromDuck.length > 0) {
+        return fromDuck.map((model) => normalizeModelEntry(model, { modelCatalog })).filter((model) => model.id);
+      }
+    }
+  } catch {
+    // Empty catalog when store is unavailable.
+  }
+  return [];
+}
+
+/**
+ * Get full catalog state metadata (`source`, `fetchedAt`, `attachmentLimits`, `newChatDefault`, ...).
+ * @param {any} [ctx]
+ */
+export function getCatalogState(ctx = null) {
+  try {
+    if (ctx && !Array.isArray(ctx)) {
+      if (ctx.modelCatalog && typeof ctx.modelCatalog.getSnapshot === 'function') {
+        return ctx.modelCatalog.getSnapshot();
+      }
+      if (typeof ctx.duck?.getModelCatalogState === 'function') {
+        return ctx.duck.getModelCatalogState();
+      }
+    }
+  } catch {
+    // fall through to empty state
+  }
+  return {
+    source: 'empty',
+    fetchedAt: null,
+    etag: null,
+    lastError: null,
+    models: [],
+    attachmentLimits: {},
+    newChatDefault: null,
+    defaultModel: null
+  };
+}
+
+/**
+ * Ensure the catalog is loaded before handling a request. If empty, performs a single lazy
+ * refresh (deduped + cooldown-protected by ModelCatalogStore). Never throws.
+ * @param {any} ctx
+ */
+export async function ensureCatalogLoaded(ctx) {
+  if (!ctx || Array.isArray(ctx)) return;
+  if (getCatalog(ctx).length > 0) return;
+  try {
+    if (typeof ctx.refreshModelCatalog === 'function') {
+      await ctx.refreshModelCatalog({ force: false });
+    } else if (typeof ctx.duck?.refreshModelCatalog === 'function') {
+      await ctx.duck.refreshModelCatalog({ force: false });
+    }
+  } catch {
+    // Resolution will surface 503 model_catalog_unavailable if still empty.
+  }
+}
+
+/** Paid models are derived from upstream `accessTier` / `paid` metadata — never from a hardcoded ID list. */
+export function isPaidModel(idOrEntry, ctx = null) {
+  if (idOrEntry && typeof idOrEntry === 'object') {
+    if (typeof idOrEntry.paid === 'boolean') return idOrEntry.paid;
+    if (Array.isArray(idOrEntry.accessTier) && idOrEntry.accessTier.length > 0) {
+      return !idOrEntry.accessTier.map((t) => String(t).toLowerCase()).includes('free');
+    }
+    if (Array.isArray(idOrEntry.tiers) && idOrEntry.tiers.length > 0) {
+      return !idOrEntry.tiers.map((t) => String(t).toLowerCase()).includes('free');
+    }
+    return false;
+  }
+  const id = String(idOrEntry || '').trim();
+  if (!id) return false;
+  const entries = Array.isArray(ctx) ? ctx : getCatalog(ctx);
+  const found = entries.find((m) => m.id === id || m.model === id);
+  return Boolean(found && found.paid === true);
+}
+
+/** Model tier badge: derived from upstream `accessTier` / `tier` / `tiers`. */
+export function modelTier(idOrEntry, entry = null, ctx = null) {
+  let source = null;
+  if (idOrEntry && typeof idOrEntry === 'object') {
+    source = idOrEntry;
+  } else if (entry && typeof entry === 'object') {
+    source = entry;
+  } else {
+    const id = String(idOrEntry || '').trim();
+    const entries = Array.isArray(ctx) ? ctx : getCatalog(ctx);
+    source = entries.find((m) => m.id === id || m.model === id) || null;
+  }
+  if (!source) return 'free';
+  if (typeof source.tier === 'string' && source.tier.trim()) return source.tier.trim().toLowerCase();
+  const tiers = Array.isArray(source.accessTier)
+    ? source.accessTier.map((t) => String(t).toLowerCase())
+    : Array.isArray(source.tiers)
+      ? source.tiers.map((t) => String(t).toLowerCase())
+      : [];
+  if (tiers.includes('free')) return 'free';
   if (tiers.includes('plus')) return 'plus';
-  return 'pro';
+  if (tiers.includes('pro')) return 'pro';
+  if (tiers.includes('internal')) return 'internal';
+  return tiers[0] || (source.paid ? 'plus' : 'free');
 }
 
 /** Paid models are only available when `duck.allowPaidModels=true`. */
-export function isModelAvailable(config, entryOrId) {
-  const id = typeof entryOrId === 'string' ? entryOrId : entryOrId?.id;
-  if (!isPaidModel(id)) return true;
+export function isModelAvailable(config, entryOrId, ctx = null) {
+  const paid = isPaidModel(entryOrId, ctx);
+  if (!paid) return true;
   return config?.duck?.allowPaidModels === true;
 }
 
 /** Add v2 free/paid metadata to a normalized catalog entry. */
-export function decorateModelEntry(config, entry) {
-  const paid = isPaidModel(entry.id);
+export function decorateModelEntry(config, entry, ctx = null) {
+  const paid = isPaidModel(entry, ctx);
+  const tier = modelTier(entry, null, ctx);
   return {
     ...entry,
     paid,
-    tier: modelTier(entry.id, entry),
+    tier,
     available: !paid || config?.duck?.allowPaidModels === true,
     requires_subscription: paid,
     display_name: entry.name,
@@ -65,10 +197,47 @@ export function decorateModelEntry(config, entry) {
   };
 }
 
-const REASONING_RANK = Object.freeze({ none: 0, minimal: 1, low: 2, medium: 3, high: 4 });
+/** Resolve the effective identity tier for the current request (for reasoningEffortAccess & attachmentLimits). */
+export function resolveEffectiveTier(ctx) {
+  if (!ctx) return null;
+  const routeTier = typeof ctx.identityRoute?.tier === 'string' ? ctx.identityRoute.tier.trim().toLowerCase() : '';
+  if (routeTier) return routeTier;
+  const candidates = [
+    typeof ctx.duck?.identitySummary === 'function' ? ctx.duck.identitySummary()?.authTier : null,
+    typeof ctx.duck?.identitySummary === 'function' ? ctx.duck.identitySummary()?.subscriptionTier : null,
+    typeof ctx.identity?.getRedacted === 'function' ? ctx.identity.getRedacted()?.auth?.tier : null
+  ];
+  const normalized = [];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) normalized.push(candidate.trim().toLowerCase());
+  }
+  const nonFree = normalized.find((value) => value !== 'free');
+  if (nonFree) return nonFree;
+  if (normalized.length > 0) return 'free';
+  const allowPaid = ctx?.config?.duck?.allowPaidModels;
+  if (allowPaid !== true) return 'free';
+  return null;
+}
+
+/**
+ * Dynamic PDF page limit: explicit config override if set, otherwise upstream
+ * `attachmentLimits[tier].files.maxPagesPerFile` (free=15 / plus=35 / pro=50), fallback 15.
+ */
+export function resolvePdfMaxPages(config, ctx = null, tier = null) {
+  const explicit = Number(config?.context?.pdfSpill?.maxPages);
+  if (Number.isFinite(explicit) && explicit > 0) return Math.max(1, Math.trunc(explicit));
+  const effectiveTier = (typeof tier === 'string' && tier.trim() ? tier.trim() : resolveEffectiveTier(ctx) || 'free').toLowerCase();
+  const limits = getCatalogState(ctx)?.attachmentLimits || {};
+  const buckets = [limits[effectiveTier], limits.free, ...Object.values(limits)].filter(Boolean);
+  for (const bucket of buckets) {
+    const pages = Number(bucket?.files?.maxPagesPerFile);
+    if (Number.isFinite(pages) && pages > 0) return Math.trunc(pages);
+  }
+  return DEFAULT_PDF_MAX_PAGES;
+}
 
 /* ------------------------------------------------------------------ */
-/* Catalog normalization                                               */
+/* Tool normalization                                                  */
 /* ------------------------------------------------------------------ */
 
 export function normalizeToolName(tool) {
@@ -87,40 +256,14 @@ export function normalizeToolList(tools) {
     const normalized = normalizeToolName(tool);
     if (normalized) result.add(normalized);
   }
-  // Preserve a stable, meaningful order.
   return [TOOL_WEB_SEARCH, TOOL_IMAGE_GENERATION].filter((tool) => result.has(tool));
 }
 
-function displayName(raw) {
-  if (typeof raw.name === 'string' && raw.name.trim()) return raw.name.trim();
-  const parts = [raw.modelName, raw.modelVariant].filter((part) => typeof part === 'string' && part.trim());
-  if (parts.length) return parts.join(' ').replace(/\s+/g, ' ').trim();
-  return raw.model || raw.id || 'unknown';
-}
+/* ------------------------------------------------------------------ */
+/* Catalog normalization                                               */
+/* ------------------------------------------------------------------ */
 
-/**
- * v2.20 context capability defaults, based on real conversation measurement
- * (docs/CONTEXT-TOKENS.md §B, scripts/limit-probe-gateway.mjs):
- *   - 单条消息实测：19,500 字符通过、19,600 字符被拒（中/英文同一字符边界 → 按字符不按 token）
- *   - duck.ai 前端 inputCharLimit=16,000 只是 UI 软限制，不是服务端硬限制
- *   - 输出长度实测下界：gpt-6-luna 6,427 字符 / gpt-5.4-mini 4,335 字符（"尽量长"写作请求）
- *   - 输出 token 上限无客户端常量 → 4096 为估算值（保留 estimated 标记）
- */
-export const DEFAULT_CONTEXT_WINDOW_CHARS = 20000;
-/** v2.21: 模型配置页允许的字段与上下限（与 src/config.js 的规范化保持一致）。 */
-export const MODEL_CONFIG_LIMITS = Object.freeze({
-  context_window_chars: { min: 256, max: 200000, step: 100 },
-  max_input_chars: { min: 64, max: 200000, step: 100 },
-  max_output_tokens: { min: 16, max: 131072, step: 1 }
-});
-export const SESSION_LIMIT_BEHAVIORS = Object.freeze(['summarize_and_continue', 'new_chat']);
-/** v2.22：网关当前支持（可被开关）的工具名。 */
-export const TOOL_NAMES = Object.freeze(['web_search', 'image_generation']);
-export const DEFAULT_MAX_INPUT_CHARS = 19500;
-export const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
-const CHARS_PER_TOKEN_ESTIMATE = 3;
-
-function modelContextCapabilities(raw, id, reasoningEfforts, tools, tier) {
+function modelContextCapabilities(raw, id, reasoningEfforts, tools, tier, modelCatalog = null) {
   const upstreamCaps = raw.capabilities && typeof raw.capabilities === 'object' ? raw.capabilities : {};
   const contextWindowChars = Number.isFinite(upstreamCaps.contextWindowChars)
     ? upstreamCaps.contextWindowChars
@@ -136,8 +279,6 @@ function modelContextCapabilities(raw, id, reasoningEfforts, tools, tier) {
     : Number.isFinite(raw.maxOutputTokens)
       ? raw.maxOutputTokens
       : DEFAULT_MAX_OUTPUT_TOKENS;
-  // v2.21 修复：上游 catalog 若通过 capabilities 给出 maxOutputTokens 并显式标 estimated:false，
-  // 不能因为 raw.maxOutputTokens 缺失就误判成估算值（api-core 复核发现）。
   const maxOutputTokensEstimated =
     upstreamCaps.maxOutputTokensEstimated === true ||
     raw.maxOutputTokensEstimated === true ||
@@ -148,22 +289,37 @@ function modelContextCapabilities(raw, id, reasoningEfforts, tools, tier) {
       ? raw.maxInputChars
       : DEFAULT_MAX_INPUT_CHARS;
   const maxInputTokensEstimate = Math.max(1, Math.floor(maxInputChars / CHARS_PER_TOKEN_ESTIMATE));
-  const inputCharLimit = Number.isFinite(raw.inputCharLimit) ? raw.inputCharLimit : contextWindowChars;
-  const compactionSupported =
-    raw.compactionSupported === true || upstreamCaps.compactionSupported === true || isCompactionSupportedModel(id);
-  const activationSource =
-    raw.activationTargetPairCount ?? upstreamCaps.activationTargetPairCount;
+  const inputCharLimit = Number.isFinite(raw.inputCharLimit)
+    ? raw.inputCharLimit
+    : Number.isFinite(upstreamCaps.inputCharLimit)
+      ? upstreamCaps.inputCharLimit
+      : DEFAULT_INPUT_CHAR_LIMIT;
+
+  const unsupportedByLearning =
+    modelCatalog && typeof modelCatalog.isNativeSummarizeUnsupported === 'function'
+      ? modelCatalog.isNativeSummarizeUnsupported(id)
+      : false;
+  const explicitCompaction =
+    typeof raw.compactionSupported === 'boolean'
+      ? raw.compactionSupported
+      : typeof upstreamCaps.compactionSupported === 'boolean'
+        ? upstreamCaps.compactionSupported
+        : null;
+  const compactionSupported = explicitCompaction === false ? false : explicitCompaction === true ? true : !unsupportedByLearning;
+
+  const activationSource = raw.activationTargetPairCount ?? upstreamCaps.activationTargetPairCount;
   const activationTargetPairCount =
     Number.isFinite(activationSource) && activationSource > 0 ? Math.trunc(activationSource) : 0;
-  // v2.20: how a model behaves when the chat reaches its maximum length.
-  // - summarize_and_continue: duck.ai offers "Summarize and Continue" (compaction whitelist)
-  // - new_chat: upstream errors with DUCKCHAT_ERROR_CONVERSATION_LIMIT → user must start a new chat
-  //   (no automatic new session in the protocol; see docs/CONTEXT-TOKENS.md)
   const sessionLimitBehavior = compactionSupported ? 'summarize_and_continue' : 'new_chat';
-  // Token thresholds are computed server-side and only delivered at runtime via
-  // [SUMMARY_REFRESH_HINT].thresholdTokens; no client-side constant exists.
   const compactionTrigger = compactionSupported ? 'tokens' : null;
   const compactionThresholdTokens = null;
+  const reasoningEffortAccess = raw.reasoningEffortAccess ?? upstreamCaps.reasoningEffortAccess ?? null;
+  const supportsImageUpload =
+    typeof raw.supportsImageUpload === 'boolean'
+      ? raw.supportsImageUpload
+      : typeof upstreamCaps.supportsImageUpload === 'boolean'
+        ? upstreamCaps.supportsImageUpload
+        : null;
   return {
     contextWindowChars,
     maxInputChars,
@@ -180,7 +336,11 @@ function modelContextCapabilities(raw, id, reasoningEfforts, tools, tier) {
       webSearch: tools.includes(TOOL_WEB_SEARCH),
       imageGeneration: tools.includes(TOOL_IMAGE_GENERATION),
       reasoningEfforts,
+      reasoningEffortAccess,
       tier,
+      supportsImageUpload,
+      supportedFileTypes: Array.isArray(raw.supportedFileTypes) ? [...raw.supportedFileTypes] : [],
+      assistantPrefillUnsupported: raw.assistantPrefillUnsupported === true,
       contextWindowChars,
       maxInputChars,
       maxOutputTokens,
@@ -195,43 +355,68 @@ function modelContextCapabilities(raw, id, reasoningEfforts, tools, tier) {
   };
 }
 
-/** Normalize one catalog entry (static or provided by DuckClient). */
-export function normalizeModelEntry(raw = {}) {
-  const id = String(raw.model || raw.id || raw.modelName || '').trim();
-  const reasoningEfforts = Array.isArray(raw.reasoningEfforts)
-    ? REASONING_EFFORTS.filter((effort) => raw.reasoningEfforts.includes(effort))
-    : Array.isArray(raw.supportedReasoningEffort)
-      ? REASONING_EFFORTS.filter((effort) => raw.supportedReasoningEffort.includes(effort))
-      : [];
-  const upstreamTools = Array.isArray(raw.tools) ? raw.tools.map(String) : [];
+/** Normalize one catalog entry (from dynamic ModelCatalogStore or injected catalog). */
+export function normalizeModelEntry(raw = {}, options = {}) {
+  const modelCatalog = options.modelCatalog || null;
+  const normalized = normalizeUpstreamModel(raw) || {};
+  const id = String(normalized.id || raw.id || raw.model || '').trim();
+  const rawReasoning = Array.isArray(raw.reasoningEfforts)
+    ? raw.reasoningEfforts
+    : Array.isArray(raw.supportedReasoningEfforts)
+      ? raw.supportedReasoningEfforts
+      : Array.isArray(raw.supportedReasoningEffort)
+        ? raw.supportedReasoningEffort
+        : [];
+  const reasoningEfforts = Array.isArray(rawReasoning)
+    ? REASONING_EFFORTS.filter((effort) => rawReasoning.map((e) => String(e).toLowerCase()).includes(effort))
+    : [];
+  const upstreamTools = Array.isArray(raw.tools) && raw.tools.length > 0
+    ? raw.tools.map(String)
+    : Array.isArray(raw.supportedTools)
+      ? raw.supportedTools.map(String)
+      : Array.isArray(normalized.supportedTools)
+        ? normalized.supportedTools
+        : [];
   const tools = normalizeToolList(upstreamTools);
-  const tier = modelTier(id, raw);
-  const capabilityFields = modelContextCapabilities(raw, id, reasoningEfforts, tools, tier);
+  const tier = normalized.tier || modelTier(id, raw, modelCatalog);
+  const capabilityFields = modelContextCapabilities(raw, id, reasoningEfforts, tools, tier, modelCatalog);
+  const paid = typeof raw.paid === 'boolean' ? raw.paid : Boolean(normalized.paid);
   return {
     id,
-    name: displayName(raw),
-    display_name: displayName(raw),
-    shortName: typeof raw.shortName === 'string' ? raw.shortName : undefined,
-    createdBy: typeof raw.createdBy === 'string' ? raw.createdBy : 'duck.ai',
-    modelType: typeof raw.modelType === 'string' ? raw.modelType : reasoningEfforts.length ? 'reasoning' : 'general',
+    name: normalized.name || raw.name || raw.displayName || raw.display_name || id,
+    display_name: normalized.name || raw.display_name || raw.name || id,
+    shortName: normalized.shortName || (typeof raw.shortName === 'string' ? raw.shortName : undefined),
+    provider: normalized.provider ?? (typeof raw.provider === 'string' ? raw.provider : null),
+    createdBy: normalized.createdBy || (typeof raw.createdBy === 'string' ? raw.createdBy : 'duck.ai'),
+    modelName: normalized.modelName || id,
+    modelVariant: normalized.modelVariant || '',
+    modelType: normalized.modelType || (typeof raw.modelType === 'string' ? raw.modelType : reasoningEfforts.length ? 'reasoning' : 'general'),
     reasoningEfforts,
     supported_reasoning_efforts: reasoningEfforts,
     reasoning: reasoningEfforts.length > 0,
-    paid: isPaidModel(id),
+    reasoningEffortAccess: normalized.reasoningEffortAccess ?? raw.reasoningEffortAccess ?? null,
+    paid,
     tier,
-    requires_subscription: isPaidModel(id),
+    accessTier: normalized.accessTier || (Array.isArray(raw.accessTier) ? raw.accessTier : []),
+    requires_subscription: paid,
     tools,
     upstreamTools,
-    tiers: Array.isArray(raw.tiers) ? raw.tiers.map(String) : [],
+    tiers: Array.isArray(raw.tiers) ? raw.tiers.map(String) : normalized.tiers || [],
     default: raw.default === true,
     costRank: Number.isFinite(raw.costRank) ? raw.costRank : null,
-    isOpenSource: raw.isOpenSource === true,
-    isEncrypted: raw.isEncrypted === true,
+    isOpenSource: raw.isOpenSource === true || normalized.isOpenSource === true,
+    isEncrypted: raw.isEncrypted === true || normalized.isEncrypted === true,
+    supportsImageUpload: normalized.supportsImageUpload ?? raw.supportsImageUpload ?? null,
+    supportedFileTypes: normalized.supportedFileTypes || (Array.isArray(raw.supportedFileTypes) ? raw.supportedFileTypes : []),
+    assistantPrefillUnsupported: raw.assistantPrefillUnsupported === true || normalized.assistantPrefillUnsupported === true,
+    settingId: normalized.settingId ?? raw.settingId ?? null,
+    label: normalized.label ?? raw.label ?? null,
+    entityHasAccess: normalized.entityHasAccess ?? raw.entityHasAccess ?? null,
     ...capabilityFields
   };
 }
 
-/** v2.21：把 config.models.overrides[id] 应用到模型条目（返回新对象）。 */
+/** v2.21: apply config.models.overrides[id] to a model entry (returns new object). */
 export function applyModelOverride(entry, override) {
   if (!entry || !override || typeof override !== 'object') return entry;
   const next = { ...entry, capabilities: { ...(entry.capabilities || {}) } };
@@ -268,10 +453,6 @@ export function getModelOverrides(config) {
   return overrides && typeof overrides === 'object' && !Array.isArray(overrides) ? overrides : {};
 }
 
-/**
- * v2.22：校验 admin 提交的工具策略。
- * @returns {{ policy: {strictUnsupported:boolean, perModel:Record<string,Record<string,boolean>>}, errors: string[] }}
- */
 export function validateModelToolPolicy(raw, catalogItems = []) {
   if (raw === undefined || raw === null) return { policy: null, errors: [] };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { policy: null, errors: ['tools 必须是对象'] };
@@ -326,22 +507,27 @@ export function validateModelToolPolicy(raw, catalogItems = []) {
 }
 
 /** 模型配置页数据：每个模型的 duck.ai 默认值 + 当前覆盖值 + 允许范围。 */
-export function modelConfigPayload(config) {
+export function modelConfigPayload(config, ctx = null) {
   const overrides = getModelOverrides(config);
   const toolPolicy = getModelToolPolicy(config);
-  const items = getStaticCatalog().map((entry) => {
+  const catalogState = getCatalogState(ctx);
+  const items = getCatalog(ctx).map((entry) => {
     const override = overrides[entry.id];
     const effective = applyModelOverride(entry, override);
     const toolState = effectiveModelTools(config, entry);
     return {
       id: entry.id,
       name: entry.name,
+      provider: entry.provider,
       tier: entry.tier,
       paid: entry.paid,
+      access_tier: entry.accessTier || [],
       compaction_supported: entry.compactionSupported === true,
-      // v2.29：该模型可接受的推理等级（来自 duck.ai capabilities / 静态目录）
       reasoning_efforts: Array.isArray(entry.reasoningEfforts) ? entry.reasoningEfforts : [],
       reasoning_efforts_supported: Array.isArray(entry.reasoningEfforts) && entry.reasoningEfforts.length > 0,
+      reasoning_effort_access: entry.reasoningEffortAccess || null,
+      supports_image_upload: entry.supportsImageUpload ?? null,
+      supported_file_types: entry.supportedFileTypes || [],
       session_limit_behavior: entry.sessionLimitBehavior || (entry.compactionSupported ? 'summarize_and_continue' : 'new_chat'),
       defaults: {
         context_window_chars: entry.contextWindowChars,
@@ -351,7 +537,6 @@ export function modelConfigPayload(config) {
         max_output_tokens_estimated: entry.maxOutputTokensEstimated === true
       },
       override: override || null,
-      // v2.22：只暴露上游支持的 tool；enabled 表示管理员开关后的生效状态
       tools: TOOL_NAMES.map((tool) => ({
         name: tool,
         supported: toolState.supported.includes(tool),
@@ -373,7 +558,6 @@ export function modelConfigPayload(config) {
   return {
     object: 'model_config',
     limits: MODEL_CONFIG_LIMITS,
-    // v2.23：drop_unsupported_tool=true（默认）= 静默清理；false = 报错 400
     drop_unsupported_tool: toolPolicy.dropUnsupported !== false,
     tool_names: TOOL_NAMES,
     defaults: {
@@ -382,24 +566,34 @@ export function modelConfigPayload(config) {
       max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
       session_limit_behavior: 'new_chat'
     },
+    catalog: {
+      source: catalogState.source || 'empty',
+      fetchedAt: catalogState.fetchedAt || null,
+      etag: catalogState.etag || null,
+      lastError: catalogState.lastError || null,
+      defaultModel: defaultModelId(config, ctx),
+      newChatDefault: catalogState.newChatDefault || null,
+      attachmentLimits: catalogState.attachmentLimits || {}
+    },
     items
   };
 }
 
 /**
- * 校验并规范化 admin 提交的 overrides；返回 { overrides, errors }。
- * 未知模型 / 未知字段 / 越界值都会报错（整体 400）。
+ * Validate/normalize admin-submitted overrides; returns `{ overrides, errors }`.
+ * Uses the current dynamic catalog IDs (passed as Set) — if omitted, empty catalog rejects all IDs.
  */
-export function validateModelOverrides(raw, catalogIds = new Set(DUCK_MODELS.map((model) => model.model))) {
+export function validateModelOverrides(raw, catalogIds = new Set()) {
   if (raw === undefined || raw === null) return { overrides: {}, errors: [] };
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     return { overrides: {}, errors: ['overrides 必须是对象'] };
   }
+  const ids = catalogIds instanceof Set ? catalogIds : new Set(Array.isArray(catalogIds) ? catalogIds : []);
   const overrides = {};
   const errors = [];
   for (const [id, value] of Object.entries(raw)) {
-    if (!catalogIds.has(id)) {
-      errors.push(`未知模型: ${id}`);
+    if (!ids.has(id)) {
+      errors.push(ids.size === 0 ? `模型目录尚未加载，无法校验模型: ${id}` : `未知模型: ${id}`);
       continue;
     }
     if (value === null) continue;
@@ -443,45 +637,48 @@ export function validateModelOverrides(raw, catalogIds = new Set(DUCK_MODELS.map
   return { overrides, errors };
 }
 
-/** Static catalog from src/duck/models.js. */
-export function getStaticCatalog() {
-  return DUCK_MODELS.map((model) => normalizeModelEntry(model));
-}
-
-/** Prefer the upstream client's catalog, falling back to the static one. */
-export function getCatalog(ctx = {}) {
-  try {
-    const fromDuck = ctx.duck?.getModelCatalog?.();
-    if (Array.isArray(fromDuck) && fromDuck.length > 0) {
-      const normalized = fromDuck.map((model) => normalizeModelEntry(model)).filter((model) => model.id);
-      if (normalized.length > 0) return normalized;
-    }
-  } catch {
-    // Fall through to static catalog.
-  }
-  return getStaticCatalog();
-}
-
 export function getAliasMap(config) {
   const configured = config?.models?.aliases;
-  return {
-    ...MODEL_ALIASES,
-    ...(configured && typeof configured === 'object' && !Array.isArray(configured) ? configured : {})
-  };
+  return configured && typeof configured === 'object' && !Array.isArray(configured) ? { ...configured } : {};
 }
 
-export function defaultModelId(config) {
-  const configured = config?.duck?.defaultModel;
-  return typeof configured === 'string' && configured.trim() ? configured.trim() : DEFAULT_MODEL;
+/**
+ * Effective default model id (resolved, never an alias):
+ *   1. config.duck.defaultModel (if non-empty and present in current catalog, or catalog empty)
+ *   2. upstream newChatDefault.modelId (if present in catalog)
+ *   3. first free model in catalog
+ *   4. first model in catalog
+ *   5. null (catalog empty)
+ */
+export function defaultModelId(config, ctx = null) {
+  const configured = typeof config?.duck?.defaultModel === 'string' ? config.duck.defaultModel.trim() : '';
+  const entries = getCatalog(ctx);
+  const catalogState = getCatalogState(ctx);
+  if (entries.length === 0) {
+    return configured || catalogState?.newChatDefault?.modelId || null;
+  }
+  const aliasMap = getAliasMap(config);
+  const resolveOne = (id) => resolveAliasTarget(aliasMap, id, entries);
+  if (configured) {
+    const matched = resolveOne(configured);
+    if (matched) return matched.id;
+  }
+  const upstreamDefault = catalogState?.newChatDefault?.modelId;
+  if (upstreamDefault) {
+    const matched = resolveOne(upstreamDefault);
+    if (matched) return matched.id;
+  }
+  const firstFree = entries.find((entry) => !entry.paid);
+  return (firstFree || entries[0]).id;
 }
 
-function resolveAliasTarget(aliasMap, id) {
-  let current = String(id).trim();
+function resolveAliasTarget(aliasMap, id, entries = []) {
+  let current = String(id || '').trim();
   const seen = new Set();
   for (let depth = 0; depth < 8; depth += 1) {
     if (!current || seen.has(current)) break;
     seen.add(current);
-    const mapped = aliasMap[current];
+    const mapped = aliasMap[current] ?? aliasMap[current.toLowerCase()];
     if (typeof mapped === 'string' && mapped.trim()) {
       current = mapped.trim();
       continue;
@@ -492,52 +689,69 @@ function resolveAliasTarget(aliasMap, id) {
     }
     break;
   }
-  return current;
+  if (!Array.isArray(entries) || !entries.length) return current;
+  return (
+    entries.find((entry) => entry.id === current) ||
+    entries.find((entry) => entry.id.toLowerCase() === current.toLowerCase()) ||
+    entries.find((entry) => entry.id.toLowerCase() === current.replace(/^duck-/, '').toLowerCase()) ||
+    null
+  );
 }
 
 /**
- * Resolve a requested model id (canonical, `duck-` prefixed or configured alias)
- * into a catalog entry. Throws a 400 OpenAIError for unknown models.
+ * Resolve a requested model id against the live dynamic catalog.
+ * Throws 503 `model_catalog_unavailable` when catalog is empty (cold start & upstream unreachable),
+ * 400 `model_not_found` for unknown ids, and 403 `model_requires_subscription` for paid models
+ * when `duck.allowPaidModels` is false.
  */
-export function resolveModel(config, requestedId, { param = 'model' } = {}) {
-  const raw = requestedId == null || requestedId === '' ? defaultModelId(config) : String(requestedId).trim();
+export function resolveModel(config, requestedId, { param = 'model', ctx = null, catalog = null } = {}) {
+  const entries = catalog ? getCatalog(catalog) : getCatalog(ctx);
+  if (!entries.length) {
+    const state = getCatalogState(ctx);
+    throw modelCatalogUnavailable({
+      lastError: state?.lastError || null,
+      fetchedAt: state?.fetchedAt || null
+    });
+  }
+  const raw =
+    requestedId == null || requestedId === ''
+      ? defaultModelId(config, ctx)
+      : String(requestedId).trim();
   if (!raw) throw badRequest('Missing required parameter: "model"', param, 'model_required');
 
   const aliasMap = getAliasMap(config);
   const target = resolveAliasTarget(aliasMap, raw);
-  const catalog = getStaticCatalog();
   const model =
-    catalog.find((entry) => entry.id === target) ||
-    catalog.find((entry) => entry.id === target.toLowerCase()) ||
-    catalog.find((entry) => entry.id.toLowerCase() === target.toLowerCase()) ||
+    entries.find((entry) => entry.id === target) ||
+    entries.find((entry) => entry.id === target.toLowerCase()) ||
+    entries.find((entry) => entry.id.toLowerCase() === target.toLowerCase()) ||
     null;
 
   if (!model) {
-    const available = catalog.map((entry) => entry.id).join(', ');
+    const available = entries.map((entry) => entry.id).join(', ');
     throw badRequest(`Unknown model "${raw}". Available models: ${available}`, param, 'model_not_found');
   }
 
-  // v2: paid (Plus/Pro) models are rejected locally unless explicitly enabled.
-  if (isPaidModel(model.id) && config?.duck?.allowPaidModels !== true) {
+  if (isPaidModel(model) && config?.duck?.allowPaidModels !== true) {
     throw modelRequiresSubscription(model.id);
   }
 
   return {
     requested: raw,
     id: model.id,
-    model: decorateModelEntry(config, model),
+    model: decorateModelEntry(config, model, ctx),
+    paid: Boolean(model.paid),
     aliased: model.id !== raw,
     resolvedFrom: target !== raw ? target : undefined
   };
 }
 
 /**
- * Validate/normalize a reasoning effort against the model's supported list.
- * Invalid enum values → 400. Valid-but-unsupported values are downgraded to the
- * nearest supported effort (max supported when above the range), with a note that
- * the API layer surfaces through response headers.
+ * Validate/normalize a reasoning effort against the model's supported list (and optional identity tier).
+ * Invalid enum values → 400. Valid-but-unsupported values (including tier-restricted efforts) are
+ * downgraded to the nearest supported effort, with a note.
  */
-export function resolveReasoningEffort(model, requested, { param = 'reasoning_effort' } = {}) {
+export function resolveReasoningEffort(model, requested, { param = 'reasoning_effort', tier = null } = {}) {
   const requestedEffort = requested == null || requested === '' ? 'none' : String(requested).trim().toLowerCase();
   if (!REASONING_EFFORTS.includes(requestedEffort)) {
     throw badRequest(
@@ -547,11 +761,20 @@ export function resolveReasoningEffort(model, requested, { param = 'reasoning_ef
     );
   }
 
-  const supported = Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts : [];
+  const allSupported = Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts : [];
+  const supported = getAllowedReasoningEfforts(model, tier);
   if (requestedEffort === 'none') {
     return { effort: 'none', requested: requestedEffort, adjusted: false, note: null };
   }
   if (supported.length === 0) {
+    if (allSupported.length > 0 && tier) {
+      return {
+        effort: 'none',
+        requested: requestedEffort,
+        adjusted: true,
+        note: `model "${model?.id || 'unknown'}" does not grant "${requestedEffort}" for tier "${tier}"; using "none"`
+      };
+    }
     return {
       effort: 'none',
       requested: requestedEffort,
@@ -573,7 +796,6 @@ export function resolveReasoningEffort(model, requested, { param = 'reasoning_ef
   } else if (requestedRank > REASONING_RANK[max]) {
     effort = max;
   } else {
-    // Nearest supported effort; ties prefer the higher effort.
     let best = supportedSorted[0];
     let bestDistance = Number.POSITIVE_INFINITY;
     for (const candidate of supportedSorted) {
@@ -590,12 +812,11 @@ export function resolveReasoningEffort(model, requested, { param = 'reasoning_ef
     effort,
     requested: requestedEffort,
     adjusted: effort !== requestedEffort,
-    note: `model "${model?.id || 'unknown'}" supports reasoning_effort ${supportedSorted.join('/')}; using "${effort}"`
+    note: `model "${model?.id || 'unknown'}" supports reasoning_effort ${supportedSorted.join('/')}${tier ? ` (tier ${tier})` : ''}; using "${effort}"`
   };
 }
 
-/** Does the model support a normalized tool (`web_search` / `image_generation`)? */
-/** v2.23：读取「模型工具策略」配置（dropUnsupported + perModel）。 */
+/** v2.23: read model tool policy config (`dropUnsupported` + `perModel`). */
 export function getModelToolPolicy(config) {
   const raw = config?.models?.tools;
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -604,7 +825,7 @@ export function getModelToolPolicy(config) {
   return { dropUnsupported: source.dropUnsupported !== false, perModel };
 }
 
-/** 某模型的上游支持工具（静态目录）与管理员开关后的生效工具。 */
+/** Upstream-supported tools for a model + admin-toggled effective tools. */
 export function effectiveModelTools(config, entry) {
   const supported = Array.isArray(entry?.tools) ? entry.tools.filter(Boolean) : [];
   const { perModel } = getModelToolPolicy(config);
@@ -620,14 +841,7 @@ export function modelSupportsTool(model, tool) {
   return Array.isArray(model?.tools) && model.tools.includes(normalized);
 }
 
-/**
- * Parse an OpenAI `tools` array into gateway capability flags.
- * Only web_search / image_generation are supported; other tool types are
- * rejected with a clear error (function calling is not proxied).
- */
 export function parseTools(config, tools, { param = 'tools' } = {}) {
-  // v2.22：只做解析与归类，不再因为「不支持的 tool」抛错——
-  // 由 resolveToolFlags 按 models.tools.strictUnsupported 决定丢弃还是报错。
   const result = { webSearch: false, imageGeneration: false, unsupported: [], malformed: [] };
   if (tools == null) return result;
   if (!Array.isArray(tools)) throw badRequest(`"${param}" must be an array`, param, 'invalid_tools');
@@ -642,8 +856,7 @@ export function parseTools(config, tools, { param = 'tools' } = {}) {
     } else if (type === 'image_generation') {
       result.imageGeneration = true;
     } else if (type === 'function') {
-      // v2.44：客户端工具（function calling 桥）由 ./tool-protocol.js 处理；
-      // 这里不算 unsupported，避免 strict 模式误报 400。
+      // Client function calling handled by tool-protocol.js.
     } else {
       result.unsupported.push(type || '(missing type)');
     }
@@ -655,43 +868,50 @@ export function parseTools(config, tools, { param = 'tools' } = {}) {
 /* GET /v1/models                                                      */
 /* ------------------------------------------------------------------ */
 
-/**
- * Build the OpenAI list payload. Only canonical ids and their `duck-` prefixed
- * variants are listed; configured aliases (e.g. `gpt-6`, `gpt6`, `duck`) remain
- * resolvable by the handlers but are intentionally not listed to avoid duplicate
- * models in clients. `default_model` is resolved (never an alias id).
- */
-export function listModelsPayload(config) {
-  const catalog = getStaticCatalog();
+export function listModelsPayload(config, ctx = null) {
+  const catalog = getCatalog(ctx);
+  const catalogState = getCatalogState(ctx);
   const aliasMap = getAliasMap(config);
   const overrides = getModelOverrides(config);
+  const effectiveDefault = defaultModelId(config, ctx);
   const entries = [];
   const seen = new Set();
 
   const pushEntry = (id, entry, aliasOf = null) => {
     if (!id || seen.has(id)) return;
     seen.add(id);
+    const toolState = effectiveModelTools(config, entry);
     entries.push({
       id,
       object: 'model',
       created: MODEL_CREATED_AT,
       owned_by: entry.createdBy,
       created_by: entry.createdBy,
+      provider: entry.provider,
       name: entry.name,
       display_name: entry.name,
+      model_name: entry.modelName,
+      model_variant: entry.modelVariant,
+      short_name: entry.shortName || null,
+      setting_id: entry.settingId || null,
+      label: entry.label || null,
       paid: entry.paid,
       tier: entry.tier,
-      available: isModelAvailable(config, entry),
+      access_tier: entry.accessTier || [],
+      available: isModelAvailable(config, entry, ctx),
       requires_subscription: entry.paid,
       reasoning: entry.reasoning,
       supported_reasoning_efforts: entry.reasoningEfforts,
       supportedReasoningEffort: entry.reasoningEfforts,
+      reasoning_effort_access: entry.reasoningEffortAccess || null,
+      supports_image_upload: entry.supportsImageUpload ?? null,
+      supported_file_types: entry.supportedFileTypes || [],
+      assistant_prefill_unsupported: entry.assistantPrefillUnsupported === true,
       model_type: entry.modelType,
-      tools: effectiveModelTools(config, entry).enabled,
-      tools_supported: effectiveModelTools(config, entry).supported,
-      tools_disabled: effectiveModelTools(config, entry).disabled,
+      tools: toolState.enabled,
+      tools_supported: toolState.supported,
+      tools_disabled: toolState.disabled,
       tiers: entry.tiers,
-      // v2.11 capabilities (OpenAI-compatible top-level fields + rich object).
       context_window: entry.maxInputTokensEstimate,
       context_window_chars: entry.contextWindowChars,
       max_input_tokens: entry.maxInputTokensEstimate,
@@ -705,7 +925,7 @@ export function listModelsPayload(config) {
       max_output_tokens: entry.maxOutputTokens,
       max_output_tokens_estimated: entry.maxOutputTokensEstimated === true,
       capabilities: entry.capabilities,
-      default: entry.id === defaultModelId(config) || entry.default,
+      default: entry.id === effectiveDefault || entry.default,
       ...(aliasOf ? { alias_of: aliasOf } : {}),
       ...(entry.isOpenSource ? { is_open_source: true } : {}),
       ...(entry.isEncrypted ? { is_encrypted: true } : {})
@@ -721,38 +941,53 @@ export function listModelsPayload(config) {
   return {
     object: 'list',
     data: entries,
-    // Extra metadata for dashboards; OpenAI clients ignore unknown fields.
-    default_model: resolveAliasTarget(aliasMap, defaultModelId(config))
+    default_model: effectiveDefault,
+    catalog_source: catalogState.source || 'empty',
+    catalog_fetched_at: catalogState.fetchedAt || null,
+    attachment_limits: catalogState.attachmentLimits || {}
   };
 }
 
 export async function handleListModels(req, res, ctx) {
   ctx.log.endpoint = 'GET /v1/models';
-  ctx.json(200, listModelsPayload(ctx.config));
+  await ensureCatalogLoaded(ctx);
+  ctx.json(200, listModelsPayload(ctx.config, ctx));
 }
 
 /** Short catalog used by admin overview/models. */
-export function adminCatalogItems(config) {
+export function adminCatalogItems(config, ctx = null) {
   const overrides = getModelOverrides(config);
-  return getStaticCatalog().map((entry) => {
-    const decorated = decorateModelEntry(config, applyModelOverride(entry, overrides[entry.id]));
+  const effectiveDefault = defaultModelId(config, ctx);
+  return getCatalog(ctx).map((entry) => {
+    const decorated = decorateModelEntry(config, applyModelOverride(entry, overrides[entry.id]), ctx);
+    const toolState = effectiveModelTools(config, decorated);
     return {
       id: decorated.id,
       name: decorated.name,
       display_name: decorated.display_name,
+      provider: decorated.provider,
       createdBy: decorated.createdBy,
+      modelName: decorated.modelName,
+      modelVariant: decorated.modelVariant,
       modelType: decorated.modelType,
+      settingId: decorated.settingId,
+      label: decorated.label,
       paid: decorated.paid,
       tier: decorated.tier,
+      access_tier: decorated.accessTier || [],
       available: decorated.available,
       requires_subscription: decorated.requires_subscription,
       reasoning: decorated.reasoning,
       reasoningEfforts: decorated.reasoningEfforts,
       supported_reasoning_efforts: decorated.supported_reasoning_efforts,
       supportedReasoningEffort: decorated.supported_reasoning_efforts,
-      tools: effectiveModelTools(config, decorated).enabled,
-      tools_supported: effectiveModelTools(config, decorated).supported,
-      tools_disabled: effectiveModelTools(config, decorated).disabled,
+      reasoning_effort_access: decorated.reasoningEffortAccess || null,
+      supports_image_upload: decorated.supportsImageUpload ?? null,
+      supported_file_types: decorated.supportedFileTypes || [],
+      assistant_prefill_unsupported: decorated.assistantPrefillUnsupported === true,
+      tools: toolState.enabled,
+      tools_supported: toolState.supported,
+      tools_disabled: toolState.disabled,
       upstreamTools: decorated.upstreamTools,
       tiers: decorated.tiers,
       context_window: decorated.maxInputTokensEstimate,
@@ -769,7 +1004,7 @@ export function adminCatalogItems(config) {
       session_limit_behavior:
         decorated.sessionLimitBehavior ?? (decorated.compactionSupported ? 'summarize_and_continue' : 'new_chat'),
       capabilities: decorated.capabilities,
-      default: decorated.id === resolveAliasTarget(getAliasMap(config), defaultModelId(config)),
+      default: decorated.id === effectiveDefault,
       costRank: decorated.costRank
     };
   });

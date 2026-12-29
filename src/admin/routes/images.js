@@ -7,7 +7,7 @@
  *   POST   /admin/api/images/gallery/bulk-delete
  *   POST   /admin/api/images/generate
  */
-import { adminCatalogItems, isPaidModel, modelSupportsTool, resolveModel } from '../../openai/models.js';
+import { adminCatalogItems, ensureCatalogLoaded, modelSupportsTool, resolveModel } from '../../openai/models.js';
 import {
   composeImagePrompt,
   IMAGE_ASPECT_RATIOS,
@@ -49,7 +49,8 @@ async function dropCacheEntries(ctx, ids) {
 export async function handleImagesAdmin(ctx, parts, method, route) {
   if (parts.length === 2 && parts[1] === 'presets') {
     requireMethod(ctx, ['GET', 'HEAD']);
-    const catalog = adminCatalogItems(ctx.config);
+    await ensureCatalogLoaded(ctx);
+    const catalog = adminCatalogItems(ctx.config, ctx);
     const models = catalog
       .filter((m) => m?.capabilities?.imageGeneration === true)
       .map((m) => ({
@@ -117,13 +118,14 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
 
   if (parts.length === 2 && parts[1] === 'generate') {
     requireMethod(ctx, ['POST']);
+    await ensureCatalogLoaded(ctx);
     const gallery = ensureGallery(ctx);
     const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
     if (!prompt) throw badRequest('"prompt" 不能为空', 'prompt', 'prompt_required');
     if (prompt.length > 16000) throw badRequest('"prompt" 过长（最多 16000 字符）', 'prompt');
 
-    const resolved = resolveModel(ctx.config, body.model);
+    const resolved = resolveModel(ctx.config, body.model, { ctx });
     if (!modelSupportsTool(resolved.model, 'image_generation')) {
       throw badRequest(`模型 "${resolved.id}" 不支持图片生成`, 'model', 'model_not_supported');
     }
@@ -197,7 +199,7 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
     ctx.log.model = resolved.id;
     ctx.log.promptChars = composedPrompt.length;
 
-    const paidModel = isPaidModel(resolved.id);
+    const paidModel = resolved.paid === true || resolved.model?.paid === true;
     if (typeof ctx.selectIdentity === 'function') {
       await ctx.selectIdentity({ paidModel, rebindPaid: true });
     }

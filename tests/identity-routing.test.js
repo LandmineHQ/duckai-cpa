@@ -134,7 +134,7 @@ test('付费模型：无订阅身份 → 403 model_requires_subscription；绑�
     const denied = await v1Request(server.baseUrl, '/v1/chat/completions', {
       method: 'POST',
       headers: { 'X-Session-Id': 'sess_paid_route' },
-      body: chatBody({ model: 'gpt-5.6-terra' })
+      body: chatBody({ model: 'gpt-6.1-terra' })
     });
     assert.equal(denied.status, 403, denied.text);
     assert.equal(denied.json.error.code, 'model_requires_subscription');
@@ -146,7 +146,7 @@ test('付费模型：无订阅身份 → 403 model_requires_subscription；绑�
     const allowed = await v1Request(server.baseUrl, '/v1/chat/completions', {
       method: 'POST',
       headers: { 'X-Session-Id': 'sess_paid_allowed', 'X-Session-Id2': 'x' },
-      body: chatBody({ model: 'gpt-5.6-terra' })
+      body: chatBody({ model: 'gpt-6.1-terra' })
     });
     assert.equal(allowed.status, 200, allowed.text);
     const binding = pool.getBinding('sess_paid_allowed');

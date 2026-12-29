@@ -1,10 +1,11 @@
-import { adminCatalogItems } from '../../openai/models.js';
+import { adminCatalogItems, ensureCatalogLoaded, getCatalogState } from '../../openai/models.js';
 import { requireMethod } from './helpers.js';
 
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 
 async function handleOverview(ctx) {
   requireMethod(ctx, ['GET', 'HEAD']);
+  await ensureCatalogLoaded(ctx);
   const upstream = await ctx.getUpstreamHealth();
   const stats = ctx.store.getStats();
   const queue = ctx.queue?.snapshot?.() || null;
@@ -53,7 +54,8 @@ async function handleOverview(ctx) {
     upstream: { ...upstream, rateLimited, queue },
     identities,
     stats,
-    models: adminCatalogItems(ctx.config),
+    models: adminCatalogItems(ctx.config, ctx),
+    modelCatalog: getCatalogState(ctx),
     // v2.24：token 消耗总览（分模型 / 分身份×模型）+ 日志保留策略
     tokens: typeof ctx.store.getUsage === 'function' ? ctx.store.getUsage() : null,
     logRetention: typeof ctx.store.getLogRetention === 'function' ? ctx.store.getLogRetention() : null,

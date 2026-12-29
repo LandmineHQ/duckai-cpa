@@ -34,15 +34,6 @@ import { ProxyManager } from '../src/duck/proxy.js';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
 
-const FREE_MODELS = [
-  'gpt-6-luna',
-  'gpt-5.4-mini',
-  'claude-haiku-4-5',
-  'mistral-small-2603',
-  'tinfoil/gpt-oss-120b',
-  'tinfoil/gemma4-31b'
-];
-const PAID_MODELS = ['gpt-5.6-terra', 'gpt-5.6-sol', 'claude-sonnet-5-5', 'claude-opus-5-5'];
 const INPUT_STEPS = [4000, 8000, 12000, 15000, 16000, 16200, 20000];
 const CHARS_PER_TOKEN_ESTIMATE = 3;
 
@@ -50,7 +41,8 @@ class UsageError extends Error {}
 
 function parseArgs(argv) {
   const options = {
-    models: FREE_MODELS,
+    models: null,
+    modelPreset: 'all-free',
     intervalMs: 9000,
     retryWaitMs: 60000,
     maxTurns: 20,
@@ -73,12 +65,20 @@ function parseArgs(argv) {
       case arg === '-h' || arg === '--help':
         options.help = true;
         break;
-      case arg === '--models' || arg.startsWith('--models='):
-        options.models = String(takeValue() || '')
-          .split(',')
-          .map((value) => value.trim())
-          .filter(Boolean);
+      case arg === '--models' || arg.startsWith('--models='): {
+        const raw = String(takeValue() || '').trim();
+        if (raw === 'all-free' || raw === 'all') {
+          options.models = null;
+          options.modelPreset = raw;
+        } else {
+          options.models = raw
+            .split(',')
+            .map((value) => value.trim())
+            .filter(Boolean);
+          options.modelPreset = 'explicit';
+        }
         break;
+      }
       case arg === '--interval' || arg.startsWith('--interval='):
         options.intervalMs = Math.max(1000, Number(takeValue()) || 9000);
         break;
@@ -107,15 +107,32 @@ function parseArgs(argv) {
         options.out = String(takeValue() || '');
         break;
       case arg === '--include-paid':
-        options.models = [...FREE_MODELS, ...PAID_MODELS];
+        options.models = null;
+        options.modelPreset = 'all';
         break;
       default:
         throw new UsageError(`未知参数: ${arg}`);
     }
   }
   if (options.help) return options;
-  if (!options.models.length) throw new UsageError('--models 不能为空');
+  if (options.modelPreset === 'explicit' && (!options.models || !options.models.length)) {
+    throw new UsageError('--models 不能为空');
+  }
   return options;
+}
+
+function resolveCatalogModels(client, options) {
+  if (Array.isArray(options.models) && options.models.length > 0) return options.models;
+  const catalog = (typeof client.getModelCatalog === 'function' ? client.getModelCatalog() : [])
+    .map((entry) => (typeof entry === 'string' ? { id: entry, paid: false } : entry))
+    .filter((entry) => entry && (entry.id || entry.model));
+  if (options.modelPreset === 'all') return catalog.map((entry) => entry.id || entry.model);
+  if (options.modelPreset === 'all-free') {
+    const free = catalog.filter((entry) => entry.paid !== true).map((entry) => entry.id || entry.model);
+    if (free.length) return free;
+  }
+  const fallback = typeof client.getDefaultModel === 'function' ? client.getDefaultModel() : null;
+  return fallback ? [fallback] : [];
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -336,6 +353,10 @@ async function main() {
   };
   const client = createClient(config, logger);
   await client.init?.();
+  options.models = resolveCatalogModels(client, options);
+  if (!options.models.length) {
+    throw new UsageError('未能从上游目录解析出可用模型（目录为空或未初始化）');
+  }
   console.log(
     `probe start · models=${options.models.length} · interval=${options.intervalMs}ms · maxTurns=${options.maxTurns} · proxy=${config?.proxy?.enabled ? 'on' : 'off'}`
   );

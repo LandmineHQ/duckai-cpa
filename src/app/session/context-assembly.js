@@ -38,6 +38,9 @@ import { guardConversation } from '../../openai/context-guard.js';
 import { OpenAIError } from '../../openai/errors.js';
 
 const CAPACITY_MESSAGE = '上下文超过 PDF 容量（15 页），请调用 /v1/compact 手动压缩后重试';
+function capacityMessage(maxPages) {
+  return `上下文超过 PDF 容量（${maxPages} 页），请调用 /v1/compact 手动压缩后重试`;
+}
 const TOOLS_PDF_INSTRUCTION =
   '\n\n[系统提示] 附件 client-tools.pdf 是本次会话的客户端工具说明，请先阅读再按需调用工具。';
 const CONTEXT_PDF_INSTRUCTION = `\n\n[系统提示] ${PDF_PURPOSE_TEXT.replace(/^PDF 用途说明：/, '')}`;
@@ -443,7 +446,7 @@ export async function assembleContextMessages(input) {
       }
     } catch (error) {
       if (error && error.code === 'context_pdf_capacity_exceeded') {
-        throw new OpenAIError(CAPACITY_MESSAGE, {
+        throw new OpenAIError(capacityMessage(maxPages), {
           status: 413,
           type: 'invalid_request_error',
           code: 'context_pdf_capacity_exceeded',

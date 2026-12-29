@@ -5,45 +5,35 @@
  * Design notes / differences from duck.ai's native summarizer: docs/COMPACT.md.
  */
 import { DuckError } from './index.js';
-import { DEFAULT_MODEL, getModelCapabilities } from './models.js';
 
 export const DEFAULT_MAX_SUMMARY_CHARS = 4000;
 export const MIN_SUMMARY_CHARS = 200;
 export const MAX_SUMMARY_PROMPT_CHARS = 20000;
 export const SUMMARY_PROMPT_VERSION = 1;
 
-/**
- * duck.ai compaction model allow-list (bundle module 76036 `r`/`a`).
- * `claude-haiku-5-5` is internal-tier only (list `o`) — non-internal tiers do NOT auto-compact it.
- */
-export const COMPACTION_MODELS = Object.freeze([
-  'claude-haiku-4-5',
-  'claude-haiku-5-5',
-  'claude-sonnet-4-6',
-  'claude-sonnet-5-5',
-  'claude-opus-4-8',
-  'claude-opus-5-5',
-  'gpt-5.4-mini',
-  'gpt-5.6-terra',
-  'gpt-5.6-sol'
-]);
-/** Models that need `tier === 'internal'` for compaction (bundle `o` list). */
-export const COMPACTION_INTERNAL_ONLY = Object.freeze(['claude-haiku-5-5']);
 /** Fallback pair-count rule when no activation target is supplied (bundle fallback rule). */
 export const FALLBACK_MIN_NEW_PAIRS = 4;
 
 /**
- * Whether a model participates in automatic compaction (`Ce(model, isInternal)` in the bundle).
- * gpt-6-luna is deliberately absent (duck.ai never auto-compacts it).
+ * Dynamic compaction eligibility (v2.72): no hardcoded model allow-list.
+ * Native `/summarize` is optimistically attempted for any model unless:
+ *  - the model entry explicitly declares `compactionSupported === false`, or
+ *  - runtime self-learning recorded that native `/summarize` returned 404 / ERR_MODEL_UNAVAILABLE.
  * @param {string} model
- * @param {{ internalTier?: boolean } | boolean} [options]
+ * @param {{ internalTier?: boolean, modelEntry?: any, modelCatalog?: any, client?: any } | boolean} [options]
  * @returns {boolean}
  */
 export function isCompactionSupported(model, options = {}) {
-  const internalTier = typeof options === 'boolean' ? options : options.internalTier === true;
+  const opts = typeof options === 'boolean' ? { internalTier: options } : options || {};
   const id = String(model || '');
-  if (!COMPACTION_MODELS.includes(id)) return false;
-  if (COMPACTION_INTERNAL_ONLY.includes(id) && !internalTier) return false;
+  if (!id) return false;
+  const catalog = opts.modelCatalog || opts.client?.modelCatalog || null;
+  const entry = opts.modelEntry || (catalog && typeof catalog.findModel === 'function' ? catalog.findModel(id) : null);
+  if (entry && entry.compactionSupported === false) return false;
+  if (entry && entry.capabilities && entry.capabilities.compactionSupported === false) return false;
+  if (catalog && typeof catalog.isNativeSummarizeUnsupported === 'function' && catalog.isNativeSummarizeUnsupported(id)) {
+    return false;
+  }
   return true;
 }
 
@@ -247,7 +237,7 @@ export function shouldCompact(input, options = {}) {
   const config = objectForm ? input || {} : options || {};
   const messages = objectForm ? null : input;
   const model = config.model !== undefined ? String(config.model) : null;
-  if (model !== null && !isCompactionSupported(model, { internalTier: config.internalTier === true })) return false;
+  if (model !== null && !isCompactionSupported(model, { internalTier: config.internalTier === true, modelEntry: config.modelEntry, modelCatalog: config.modelCatalog, client: config.client })) return false;
 
   const pairCount = Number.isInteger(config.pairCount) ? Math.max(0, config.pairCount) : messages ? countPairs(messages) : 0;
   const coveredPairCount = Number.isInteger(config.coveredPairCount) && config.coveredPairCount >= 0 ? config.coveredPairCount : 0;
@@ -467,8 +457,16 @@ export async function summarizeMessages(client, messages, options = {}) {
       retriable: false
     });
   }
-  const model = String(options.model || client.defaultModel || DEFAULT_MODEL);
-  const capabilities = getModelCapabilities(model);
+  const model = String(options.model || (typeof client.getDefaultModel === 'function' ? client.getDefaultModel() : null) || client.defaultModel || '');
+  if (!model) {
+    throw new DuckError('summarizeMessages requires a model id', { status: 400, type: 'invalid_request', retriable: false });
+  }
+  const catalog = options.modelCatalog || client.modelCatalog || null;
+  const entry = catalog && typeof catalog.findModel === 'function' ? catalog.findModel(model) : null;
+  const capabilities =
+    entry?.capabilities ||
+    options.modelCapabilities ||
+    null;
   const maxSummaryChars = clamp(
     Math.floor(Number(options.maxSummaryChars) || DEFAULT_MAX_SUMMARY_CHARS),
     MIN_SUMMARY_CHARS,
@@ -492,7 +490,14 @@ export async function summarizeMessages(client, messages, options = {}) {
   // v2.71：原生端点只接受 {role,text}，无法理解图片；含图历史必须走带图片的聊天摘要，
   // 不得把图片降级成 "[图片 x1]" 占位后声称已摘要。
   const imageCount = countMessageImages(included);
-  const nativeSupported = imageCount === 0 && isCompactionSupported(model, { internalTier: options.internalTier === true });
+  const nativeSupported =
+    imageCount === 0 &&
+    isCompactionSupported(model, {
+      internalTier: options.internalTier === true,
+      modelEntry: entry,
+      modelCatalog: catalog,
+      client
+    });
   if (nativeSupported && typeof client.summarizeNative === 'function') {
     try {
       const native = await client.summarizeNative({
@@ -510,6 +515,9 @@ export async function summarizeMessages(client, messages, options = {}) {
       const nativeText = String((native && native.text) || '').trim();
       if (!nativeText) {
         throw new DuckError('native summarizer returned an empty summary', { status: 502, type: 'empty_summary', retriable: true });
+      }
+      if (catalog && typeof catalog.markNativeSummarizeSupported === 'function') {
+        catalog.markNativeSummarizeSupported(model);
       }
       const text = nativeText.slice(0, maxSummaryChars);
       const outputChars = text.length;
@@ -546,6 +554,14 @@ export async function summarizeMessages(client, messages, options = {}) {
       if (nativeStatus === 418 || nativeStatus === 429) {
         throw nativeError;
       }
+      // Runtime self-learning: HTTP 404 or ERR_MODEL_UNAVAILABLE means this model has no native
+      // summarize support; remember it so subsequent calls skip /summarize and go straight to chat.
+      const nativeCode = String(nativeError?.code || nativeError?.type || nativeError?.upstreamType || '');
+      if (nativeStatus === 404 || /ERR_MODEL_UNAVAILABLE/i.test(nativeCode)) {
+        if (catalog && typeof catalog.markNativeSummarizeUnsupported === 'function') {
+          catalog.markNativeSummarizeUnsupported(model, 'ERR_MODEL_UNAVAILABLE');
+        }
+      }
       // Fall back to a normal chat summary (e.g. endpoint missing on an older upstream / 4xx).
       const fallbackReason = (nativeError && (nativeError.code || nativeError.type || nativeError.message)) || 'native_unavailable';
       try {
@@ -580,7 +596,7 @@ export async function summarizeMessages(client, messages, options = {}) {
     capabilities,
     options,
     fallbackReason:
-      imageCount > 0 ? 'multimodal_history' : nativeSupported ? null : 'compaction_unsupported_model'
+      imageCount > 0 ? 'multimodal_history' : nativeSupported ? 'native_unavailable_or_absent' : 'compaction_unsupported_model'
   });
 }
 
@@ -823,8 +839,6 @@ export default {
   estimateTokens,
   shouldCompact,
   summarizeMessages,
-  COMPACTION_MODELS,
-  COMPACTION_INTERNAL_ONLY,
   FALLBACK_MIN_NEW_PAIRS,
   isCompactionSupported,
   getActivationTargetPairCount,

@@ -12,6 +12,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { toOpenAIError } from '../openai/errors.js';
+import { createModelCatalogStore } from '../duck/models.js';
 import { createUpstreamQueue } from '../upstream/queue.js';
 import { createSessionsStore } from '../admin/sessions.js';
 import { createImageGalleryStore } from '../admin/image-gallery.js';
@@ -291,10 +292,87 @@ export function createServer(options = {}) {
     return upstream;
   }
 
+  // v2.72：动态模型目录。优先使用注入的 modelCatalog 或 duck.modelCatalog；
+  // 否则为测试/嵌入式 DuckClient 包装一个内存目录（有数据则注入，空数组保持空目录不硬编码兜底）。
+  let modelCatalog = options.modelCatalog || duck?.modelCatalog || null;
+  if (!modelCatalog) {
+    modelCatalog = createModelCatalogStore({ logger });
+    if (typeof duck?.getModelCatalog === 'function') {
+      try {
+        const injectedModels = duck.getModelCatalog();
+        if (Array.isArray(injectedModels) && injectedModels.length > 0) {
+          const injectedState = typeof duck.getModelCatalogState === 'function' ? duck.getModelCatalogState() : {};
+          modelCatalog.setSnapshot(
+            {
+              models: injectedModels,
+              attachmentLimits: injectedState?.attachmentLimits || {},
+              newChatDefault: injectedState?.newChatDefault || null
+            },
+            {
+              source: injectedState?.source || 'injected',
+              etag: injectedState?.etag || null,
+              fetchedAt: injectedState?.fetchedAt || Date.now(),
+              persist: false
+            }
+          );
+        }
+      } catch {
+        // 保持空目录，由 503 model_catalog_unavailable 明确暴露。
+      }
+    }
+  }
+
+  async function refreshModelCatalog(refreshOptions = {}) {
+    let result = null;
+    try {
+      if (typeof duck?.refreshModelCatalog === 'function') {
+        result = await duck.refreshModelCatalog(refreshOptions);
+      }
+    } catch (error) {
+      result = { ok: false, error: error?.message || String(error) };
+    }
+    if (duck && duck.modelCatalog === modelCatalog) {
+      return result || { ok: true, snapshot: modelCatalog.getSnapshot() };
+    }
+    if (result && result.ok === false) {
+      modelCatalog.recordFetchFailure(result.error || 'model catalog refresh failed');
+      return result;
+    }
+    try {
+      if (typeof duck?.getModelCatalog === 'function') {
+        const liveModels = duck.getModelCatalog();
+        const liveState = typeof duck.getModelCatalogState === 'function' ? duck.getModelCatalogState() : {};
+        if (Array.isArray(liveModels) && liveModels.length > 0) {
+          modelCatalog.setSnapshot(
+            {
+              models: liveModels,
+              attachmentLimits: liveState?.attachmentLimits || {},
+              newChatDefault: liveState?.newChatDefault || null
+            },
+            {
+              source: liveState?.source || 'upstream',
+              etag: liveState?.etag || null,
+              fetchedAt: liveState?.fetchedAt || Date.now(),
+              persist: false
+            }
+          );
+          modelCatalog.clearSummarizeUnsupported?.();
+          return { ok: true, snapshot: modelCatalog.getSnapshot() };
+        }
+      }
+    } catch {
+      // 保留现有态
+    }
+    if (result && result.error) modelCatalog.recordFetchFailure(result.error);
+    return result || { ok: false, error: 'model catalog refresh unavailable', snapshot: modelCatalog.getSnapshot() };
+  }
+
   const baseContext = {
     config,
     store,
     duck,
+    modelCatalog,
+    refreshModelCatalog,
     queue,
     sessions,
     imageGallery,
@@ -321,6 +399,8 @@ export function createServer(options = {}) {
     config,
     store,
     duck,
+    modelCatalog,
+    refreshModelCatalog,
     queue,
     identities,
     history,

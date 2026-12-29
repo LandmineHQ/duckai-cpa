@@ -19,7 +19,7 @@
     "duck":  {
                  "baseUrl":  "https://duck.ai",
                  "userAgent":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
-                 "defaultModel":  "gpt-6-luna",
+                 "defaultModel":  null,
                  "timeoutMs":  120000,
                  "allowPaidModels":  false,
                  "challenge":  {
@@ -50,9 +50,6 @@
                 },
     "models":  {
                    "aliases":  {
-                                   "gpt-6":  "gpt-6-luna",
-                                   "gpt6":  "gpt-6-luna",
-                                   "duck":  "gpt-6-luna"
                                }
                },
     "identity":  {

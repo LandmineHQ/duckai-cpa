@@ -91,14 +91,16 @@ export const DEFAULT_CONFIG = Object.freeze({
     pdfSpill: {
       enabled: true,
       inputCharLimit: 20000,
-      maxPages: 15
+      // v2.72：null = 按上游 attachmentLimits[身份 tier].files.maxPagesPerFile 动态取值（free=15 / plus=35 / pro=50）
+      maxPages: null
     }
   },
   duck: {
     baseUrl: 'https://duck.ai',
     userAgent:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
-    defaultModel: 'gpt-6-luna',
+    // v2.72：默认跟随上游 /duckchat/v1/models 的 newChatDefault，不再硬编码具体模型
+    defaultModel: null,
     timeoutMs: 120000,
     allowPaidModels: false,
     challenge: { engine: 'jsdom', refreshAheadMs: 30000 },
@@ -123,8 +125,11 @@ export const DEFAULT_CONFIG = Object.freeze({
   // v2.21: per-model context/output overrides edited in the dashboard「模型配置」页。
   // 形如 { 'gpt-6-luna': { context_window_chars: 20000, max_input_chars: 19500, max_output_tokens: 8192 } }
   models: {
-    aliases: { 'gpt-6': 'gpt-6-luna', gpt6: 'gpt-6-luna', duck: 'gpt-6-luna' },
+    // v2.72：不再硬编码内置别名；别名仅为用户显式配置项
+    aliases: {},
     overrides: {},
+    // v2.72：上游 /duckchat/v1/models 动态目录刷新间隔（默认 15 分钟；0 = 关闭后台定时刷新）
+    catalog: { refreshIntervalMs: 900000 },
     // v2.23：每模型工具开关 + 不支持工具的处理策略
     //   dropUnsupported=true（默认）：静默清理——请求里不可用的 tool 直接丢弃，不报错
     //   dropUnsupported=false：关闭静默清理——不可用的 tool 返回 400
@@ -203,6 +208,7 @@ export const ADMIN_EDITABLE_PATHS = Object.freeze([
   'logging.maxEntries',
   'logging.maxAgeDays',
   'history.retentionDays',
+  'models.catalog.refreshIntervalMs',
   'prompts.defaultSystemPrompt',
   'prompts.mode',
   'prompts.source',
@@ -414,7 +420,10 @@ export function normalizeContextConfig(raw = {}) {
         5000,
         200000
       ),
-      maxPages: toInteger(pdfSpillSource.maxPages, DEFAULT_CONFIG.context.pdfSpill.maxPages, 1, 15)
+      maxPages:
+        pdfSpillSource.maxPages === null || pdfSpillSource.maxPages === '' || pdfSpillSource.maxPages === undefined
+          ? null
+          : toInteger(pdfSpillSource.maxPages, DEFAULT_CONFIG.context.pdfSpill.maxPages ?? 15, 1, 100)
     }
   };
 }
@@ -597,6 +606,14 @@ export function normalizeModelToolPolicy(raw) {
   return { dropUnsupported: toBoolean(source.dropUnsupported, true) !== false, perModel };
 }
 
+function normalizeCatalogRefreshInterval(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_CONFIG.models.catalog.refreshIntervalMs;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_CONFIG.models.catalog.refreshIntervalMs;
+  if (num === 0) return 0;
+  return Math.min(86400000, Math.max(60000, Math.trunc(num)));
+}
+
 export function normalizeModelOverrides(raw) {
   if (!isPlainObject(raw)) return {};
   const out = {};
@@ -683,7 +700,10 @@ export function normalizeConfig(raw = {}) {
         .map((key) => (typeof key === 'string' ? key.trim() : ''))
         .filter((key) => Boolean(key))
     : [];
-  const defaultModel = toStringValue(duck.defaultModel, 'gpt-6-luna').trim() || 'gpt-6-luna';
+  const defaultModel =
+    typeof duck.defaultModel === 'string' && duck.defaultModel.trim()
+      ? duck.defaultModel.trim()
+      : null;
   const logLevel = LOG_LEVELS.includes(String(logging.level)) ? String(logging.level) : 'info';
   const promptMode = PROMPT_MODES.includes(String(prompts.mode)) ? String(prompts.mode) : 'inline';
   // v2.28.1：默认来源改为 duckai（未显式设置且没有自定义提示词时）；显式设置优先。
@@ -767,7 +787,10 @@ export function normalizeConfig(raw = {}) {
     models: {
       aliases: sanitizeStringMap(models.aliases),
       overrides: normalizeModelOverrides(models.overrides),
-      tools: normalizeModelToolPolicy(models.tools)
+      tools: normalizeModelToolPolicy(models.tools),
+      catalog: {
+        refreshIntervalMs: normalizeCatalogRefreshInterval(models.catalog?.refreshIntervalMs)
+      }
     },
     tools: {
       webSearch: toBoolean(tools.webSearch, true),
@@ -985,8 +1008,15 @@ function assertEditableValue(dotted, value) {
       if (!Number.isFinite(number) || number < min || number > max) fail(`number ${min}-${max}`);
       return;
     }
+    case 'models.catalog.refreshIntervalMs': {
+      const number = Number(value);
+      if (!Number.isInteger(number) || (number !== 0 && (number < 60000 || number > 86400000))) {
+        fail('integer 0 (disabled) or 60000-86400000');
+      }
+      return;
+    }
     case 'duck.defaultModel':
-      if (typeof value !== 'string' || !value.trim()) fail('non-empty string');
+      if (value !== null && typeof value !== 'string') fail('string or null');
       return;
     case 'duck.timeoutMs':
     case 'logging.maxEntries':
