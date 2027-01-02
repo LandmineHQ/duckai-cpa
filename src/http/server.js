@@ -101,15 +101,6 @@ export function createServer(options = {}) {
   const webDir = options.webDir || path.join(PROJECT_ROOT, 'web');
   const queue = options.queue || createUpstreamQueue({ config, logger });
   const sessions = options.sessions || createSessionsStore({ dataDir: store.dataDir, config, logger });
-  let imageGallery = options.imageGallery || null;
-  if (!imageGallery && store.dataDir) {
-    try {
-      imageGallery = createImageGalleryStore({ dataDir: store.dataDir, logger });
-      void imageGallery.init?.().catch(() => {});
-    } catch {
-      imageGallery = null;
-    }
-  }
   // v2.70：图片缓存（哈希索引 / 编辑会话链 / 签名 URL）。
   let imageCache = options.imageCache || null;
   let imageSigner = options.imageSigner || null;
@@ -127,6 +118,21 @@ export function createServer(options = {}) {
       } catch {
         imageSigner = null;
       }
+    }
+  }
+  let imageGallery = options.imageGallery || null;
+  if (!imageGallery && store.dataDir) {
+    try {
+      imageGallery = createImageGalleryStore({
+        dataDir: store.dataDir,
+        logger,
+        onPruned: async (id) => {
+          if (imageCache) await imageCache.removeImage(id);
+        }
+      });
+      void imageGallery.init?.().catch(() => {});
+    } catch {
+      imageGallery = null;
     }
   }
 

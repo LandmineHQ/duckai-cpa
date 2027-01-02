@@ -1922,7 +1922,7 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 - **存储重构**（`src/db.js`、`src/admin/image-gallery.js`、`src/duck/image-convert.js`）：
   - SQLite `image_gallery` 仅保留轻量元数据及 `file_path`、`thumb_path`、`size_bytes`、`thumb_bytes`、`sha256`（新写入 `b64 = ''`）；
   - 原图二进制原子落盘到 `<dataDir>/images/orig/<id>.<ext>`，纯 JS 区域均值缩放生成 ≤480px JPEG 缩略图落盘到 `<dataDir>/images/thumb/<id>.jpg`（无原生依赖，兼容 Node 24 / Bun exe / Alpine Docker）；
-  - 历史 `image_gallery.b64` 记录在启动后台分批（以及访问时按需）自动迁移落盘、清空 `b64` 并执行 `VACUUM` 回收库体积；缩略图按需懒生成并单飞去重；删除/批量删除同步清理磁盘原图与缩略图。
+  - 历史 `image_gallery.b64` 记录在启动后台分批（以及访问时按需）自动迁移落盘、清空 `b64` 并执行 `VACUUM` 回收库体积；缩略图按需懒生成并单飞去重；删除/批量删除同步清理磁盘原图与缩略图；访问原图或缩略图时若检测到磁盘原图 `ENOENT`，自动懒清理对应 SQLite 记录、残留缩略图与 `imageCache` 索引（仅缩略图缺失时自动重建；非 `ENOENT` I/O 错误不删库）。
 - **读取与分发重构**（`src/app/routes/admin.js`、`src/admin/routes/images.js`、`src/openai/images-api.js`、`src/openai/image-cache.js`）：
   - `GET /admin/api/images/gallery`（默认 `limit=24`）、`GET /admin/api/images/gallery/:id`、`POST /admin/api/images/generate` 仅返回元数据与桶化 HMAC 签名 URL（`imageUrl`、`thumbUrl`、`downloadUrl`），严禁内嵌 `b64` / `dataUrl`；
   - 新增 `GET /admin/api/images/content/:id`（支持 `?sig=` 签名或管理鉴权、不记录 admin 访问日志、支持 `?variant=thumb|orig`、`?download=1`、强 `ETag` + `If-None-Match` 304、`Cache-Control: private, max-age=3600`）；

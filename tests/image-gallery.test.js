@@ -291,3 +291,77 @@ test('images gallery 历史数据兼容：旧版 SQLite b64 自动落盘迁移 +
     assert.deepEqual(disk2, big.buffer);
   });
 });
+
+test('图片工坊访问时懒清理：原图 ENOENT 自动删库、清残留缩略图与缓存；仅删缩略图时自动重建', async () => {
+  const big = makeGradientPng(640, 480);
+  const duck = new MockDuckClient();
+  for (let i = 1; i <= 3; i += 1) {
+    duck.enqueueChat({
+      images: [
+        {
+          b64: big.b64,
+          format: 'png',
+          width: 640,
+          height: 480,
+          id: `upstream_prune_${i}`,
+          modelDisplayName: 'GPT Image'
+        }
+      ]
+    });
+  }
+
+  await withServer({ duck }, async ({ baseUrl, dataDir }) => {
+    const genOne = async (prompt) => {
+      const res = await adminRequest(baseUrl, '/admin/api/images/generate', {
+        method: 'POST',
+        body: { prompt, model: 'gpt-6-luna' }
+      });
+      assert.equal(res.status, 200, res.text);
+      return res.json.items[0];
+    };
+
+    const itemOrigReq = await genOne('原图请求触发懒清理');
+    const itemThumbReq = await genOne('缩略图请求触发懒清理');
+    const itemThumbOnly = await genOne('仅删缩略图自动重建');
+
+    const { db } = await openDatabase({ dataDir });
+
+    // 1) 手动删除 itemOrigReq 的原图，保留缩略图 → 请求原图 URL 返回 404，同时清理 DB、残留缩略图与 image_hashes 缓存
+    const origPath1 = path.join(dataDir, 'images', 'orig', `${itemOrigReq.id}.png`);
+    const thumbPath1 = path.join(dataDir, 'images', 'thumb', `${itemOrigReq.id}.jpg`);
+    assert.ok((await fs.stat(origPath1)).size > 0);
+    assert.ok((await fs.stat(thumbPath1)).size > 0);
+    assert.ok(db.prepare('SELECT id FROM image_hashes WHERE id = ?').get(itemOrigReq.id), '应已写入 image_hashes 缓存');
+
+    await fs.unlink(origPath1);
+    const res1 = await fetch(`${baseUrl}${itemOrigReq.imageUrl}`);
+    assert.equal(res1.status, 404);
+    assert.equal(db.prepare('SELECT id FROM image_gallery WHERE id = ?').get(itemOrigReq.id), undefined, 'DB 记录应已懒清理');
+    assert.equal(db.prepare('SELECT id FROM image_hashes WHERE id = ?').get(itemOrigReq.id), undefined, 'image_hashes 缓存应同步清理');
+    await assert.rejects(() => fs.stat(thumbPath1), { code: 'ENOENT' });
+
+    // 2) 手动删除 itemThumbReq 的原图，保留缩略图 → 请求缩略图 URL 也应发现原图 ENOENT，返回 404 并清理 DB 与残留缩略图
+    const origPath2 = path.join(dataDir, 'images', 'orig', `${itemThumbReq.id}.png`);
+    const thumbPath2 = path.join(dataDir, 'images', 'thumb', `${itemThumbReq.id}.jpg`);
+    await fs.unlink(origPath2);
+    const res2 = await fetch(`${baseUrl}${itemThumbReq.thumbUrl}`);
+    assert.equal(res2.status, 404);
+    assert.equal(db.prepare('SELECT id FROM image_gallery WHERE id = ?').get(itemThumbReq.id), undefined, '缩略图访问时也应懒清理缺失原图的记录');
+    await assert.rejects(() => fs.stat(thumbPath2), { code: 'ENOENT' });
+
+    // 3) 仅删除 itemThumbOnly 的缩略图，保留原图 → 请求缩略图返回 200 并重建缩略图文件，DB 保留
+    const thumbPath3 = path.join(dataDir, 'images', 'thumb', `${itemThumbOnly.id}.jpg`);
+    await fs.unlink(thumbPath3);
+    const res3 = await fetch(`${baseUrl}${itemThumbOnly.thumbUrl}`);
+    assert.equal(res3.status, 200);
+    assert.equal(res3.headers.get('content-type'), 'image/jpeg');
+    assert.ok((await fs.stat(thumbPath3)).size > 0, '缺失缩略图应从原图自动重建');
+    assert.ok(db.prepare('SELECT id FROM image_gallery WHERE id = ?').get(itemThumbOnly.id));
+
+    // 画廊列表现在应只剩 1 张完好图片
+    const list = await adminRequest(baseUrl, '/admin/api/images/gallery');
+    assert.equal(list.status, 200);
+    assert.equal(list.json.total, 1);
+    assert.deepEqual(list.json.items.map((x) => x.id), [itemThumbOnly.id]);
+  });
+});

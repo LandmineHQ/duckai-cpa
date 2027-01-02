@@ -130,7 +130,7 @@ function rowToMeta(row) {
   };
 }
 
-export function createImageGalleryStore({ dataDir, logger = null } = {}) {
+export function createImageGalleryStore({ dataDir, logger = null, onPruned = null } = {}) {
   if (!dataDir) throw new Error('createImageGalleryStore: dataDir is required');
   const imagesDir = path.join(dataDir, 'images');
   const origDir = path.join(imagesDir, 'orig');
@@ -141,6 +141,33 @@ export function createImageGalleryStore({ dataDir, logger = null } = {}) {
   let migrationScheduled = false;
   /** 单飞缩略图懒生成，避免并发请求同一张旧图重复解码。 */
   const inFlightThumbs = new Map();
+
+  async function pruneMissingRow(db, row) {
+    if (!row || !row.id) return false;
+    const id = String(row.id);
+    const result = db.prepare('DELETE FROM image_gallery WHERE id = ?').run(id);
+    if (row.thumb_path) {
+      await safeUnlink(resolveWithin(imagesDir, row.thumb_path));
+    }
+    if (SAFE_ID_RE.test(id)) {
+      await safeUnlink(resolveWithin(imagesDir, `thumb/${id}.jpg`));
+    }
+    if ((result.changes || 0) > 0) {
+      logger?.info?.('[image-gallery] pruned missing image record on ENOENT', {
+        id,
+        filePath: row.file_path || null
+      });
+      if (typeof onPruned === 'function') {
+        try {
+          await onPruned(id);
+        } catch {
+          // 缓存清理失败不影响主流程
+        }
+      }
+      return true;
+    }
+    return false;
+  }
 
   async function getDb() {
     if (!dbPromise) {
@@ -329,10 +356,22 @@ export function createImageGalleryStore({ dataDir, logger = null } = {}) {
       if (!row) return null;
     }
 
+    const absOrig = resolveWithin(imagesDir, row.file_path);
+    if (!absOrig) return null;
+
     const wantThumb = variant === 'thumb';
     const hashTag = (row.sha256 || cleanId).slice(0, 16);
 
     if (wantThumb && typeof row.thumb_path === 'string' && row.thumb_path.length > 0) {
+      // 原图已被手动删除（ENOENT）时，即使残留缩略图仍在磁盘，也顺带清理数据库记录与残留缩略图。
+      try {
+        await fsp.access(absOrig);
+      } catch (error) {
+        if (error && error.code === 'ENOENT') {
+          await pruneMissingRow(db, row);
+          return null;
+        }
+      }
       const absThumb = resolveWithin(imagesDir, row.thumb_path);
       if (absThumb) {
         try {
@@ -352,12 +391,13 @@ export function createImageGalleryStore({ dataDir, logger = null } = {}) {
       }
     }
 
-    const absOrig = resolveWithin(imagesDir, row.file_path);
-    if (!absOrig) return null;
     let origBuffer;
     try {
       origBuffer = await fsp.readFile(absOrig);
-    } catch {
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        await pruneMissingRow(db, row);
+      }
       return null;
     }
 
