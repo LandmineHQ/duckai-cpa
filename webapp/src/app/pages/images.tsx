@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiDelete, apiGet, apiPost, ApiError } from '@/app/lib/api';
-import { formatDateTime, formatDuration } from '@/app/lib/format';
+import { formatBytes, formatDateTime, formatDuration } from '@/app/lib/format';
 import { readImageFileAsDataUrl } from '@/app/lib/image-upload';
 import type {
   GalleryImageItem,
@@ -55,10 +55,15 @@ interface GenerateResponse {
   latencyMs: number;
 }
 
+const PAGE_SIZE = 24;
+
 interface GalleryResponse {
   ok: boolean;
   items: GalleryImageItem[];
   total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
 }
 
 function ratioClass(ratio: string): string {
@@ -82,17 +87,22 @@ function ratioClass(ratio: string): string {
 
 function downloadGalleryImage(item: GalleryImageItem) {
   const a = document.createElement('a');
-  a.href = item.dataUrl;
+  a.href = item.downloadUrl || item.imageUrl;
   const ext = item.format === 'jpeg' ? 'jpg' : item.format || 'png';
   a.download = `duckai-${item.id}.${ext}`;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
   a.click();
+  document.body.removeChild(a);
 }
 
 export function ImagesPage() {
   const [presets, setPresets] = useState<ImagePresetsResponse | null>(null);
   const [items, setItems] = useState<GalleryImageItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
 
@@ -110,6 +120,7 @@ export function ImagesPage() {
 
   // Gallery filter & selection state
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [filterStyle, setFilterStyle] = useState('all');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
@@ -117,35 +128,84 @@ export function ImagesPage() {
   const [deleteTarget, setDeleteTarget] = useState<GalleryImageItem | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [presetRes, galleryRes] = await Promise.all([
-        apiGet<ImagePresetsResponse>('/images/presets'),
-        apiGet<GalleryResponse>('/images/gallery?limit=80')
-      ]);
-      setPresets(presetRes);
-      if (presetRes.models?.length) {
-        const usable = presetRes.models.find((m) => m.id === model && m.available)
-          || presetRes.models.find((m) => m.available && m.default)
-          || presetRes.models.find((m) => m.available);
-        if (usable && usable.id !== model) setModel(usable.id);
-      }
-      setItems(Array.isArray(galleryRes.items) ? galleryRes.items : []);
-      setTotal(Number(galleryRes.total || 0));
-    } catch (err) {
-      if ((err as ApiError)?.handled) return;
-      toast.error((err as Error)?.message || '加载图片工坊失败');
-    } finally {
-      setLoading(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const queryVersionRef = useRef(0);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    const timer = window.setTimeout(() => setDebouncedQuery(searchQuery.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  const buildGalleryUrl = useCallback((offset: number, q: string, activeStyle: string) => {
+    const params = new URLSearchParams();
+    params.set('limit', String(PAGE_SIZE));
+    params.set('offset', String(offset));
+    if (activeStyle && activeStyle !== 'all') params.set('style', activeStyle);
+    if (q) params.set('q', q);
+    return `/images/gallery?${params.toString()}`;
+  }, []);
+
+  const loadPresets = useCallback(async () => {
+    try {
+      const presetRes = await apiGet<ImagePresetsResponse>('/images/presets');
+      setPresets(presetRes);
+      if (presetRes.models?.length) {
+        setModel((current) => {
+          const usable =
+            presetRes.models.find((m) => m.id === current && m.available) ||
+            presetRes.models.find((m) => m.available && m.default) ||
+            presetRes.models.find((m) => m.available);
+          return usable ? usable.id : current;
+        });
+      }
+    } catch (err) {
+      if ((err as ApiError)?.handled) return;
+      toast.error((err as Error)?.message || '加载图片工坊配置失败');
+    }
+  }, []);
+
+  const loadGallery = useCallback(
+    async ({ append = false, offset = 0, q = debouncedQuery, activeStyle = filterStyle } = {}) => {
+      const version = ++queryVersionRef.current;
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      try {
+        const galleryRes = await apiGet<GalleryResponse>(buildGalleryUrl(offset, q, activeStyle));
+        if (version !== queryVersionRef.current) return;
+        const nextItems = Array.isArray(galleryRes.items) ? galleryRes.items : [];
+        setItems((prev) => {
+          if (!append) return nextItems;
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...nextItems.filter((x) => !seen.has(x.id))];
+        });
+        setTotal(Number(galleryRes.total || 0));
+        setHasMore(Boolean(galleryRes.hasMore));
+      } catch (err) {
+        if ((err as ApiError)?.handled) return;
+        toast.error((err as Error)?.message || '加载画廊失败');
+      } finally {
+        if (version === queryVersionRef.current) {
+          if (append) setLoadingMore(false);
+          else setLoading(false);
+        }
+      }
+    },
+    [buildGalleryUrl, debouncedQuery, filterStyle]
+  );
+
+  const loadAll = useCallback(async () => {
+    await Promise.all([
+      loadPresets(),
+      loadGallery({ append: false, offset: 0, q: debouncedQuery, activeStyle: filterStyle })
+    ]);
+  }, [debouncedQuery, filterStyle, loadGallery, loadPresets]);
+
+  useEffect(() => {
+    void loadPresets();
+  }, [loadPresets]);
+
+  useEffect(() => {
+    void loadGallery({ append: false, offset: 0, q: debouncedQuery, activeStyle: filterStyle });
+  }, [debouncedQuery, filterStyle, loadGallery]);
 
   useEffect(() => {
     if (!generating) {
@@ -335,7 +395,7 @@ export function ImagesPage() {
         {(editParent || referenceImage) ? (
           <div className="flex items-center gap-3 rounded-2xl border border-primary/30 bg-primary/5 p-3">
             <img
-              src={editParent ? editParent.dataUrl : referenceImage || ''}
+              src={editParent ? editParent.thumbUrl || editParent.imageUrl : referenceImage || ''}
               alt="参考图"
               className="h-14 w-14 rounded-xl border object-cover"
             />
@@ -648,10 +708,13 @@ export function ImagesPage() {
                     }}
                   >
                     <img
-                      src={item.dataUrl}
+                      src={item.thumbUrl || item.imageUrl}
                       alt={item.prompt}
+                      width={item.width ?? undefined}
+                      height={item.height ?? undefined}
                       className="aspect-square w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                       loading="lazy"
+                      decoding="async"
                     />
                     {selectMode ? (
                       <input
@@ -723,7 +786,24 @@ export function ImagesPage() {
 
         {!loading && !generating && filteredItems.length === 0 ? (
           <div className="rounded-2xl border border-dashed py-12 text-center text-sm text-muted-foreground">
-            {items.length === 0 ? '画廊还是空的，在上方输入提示词创作第一张图片吧！' : '没有符合当前筛选条件的作品'}
+            {total === 0 && !debouncedQuery && filterStyle === 'all'
+              ? '画廊还是空的，在上方输入提示词创作第一张图片吧！'
+              : '没有符合当前筛选条件的作品'}
+          </div>
+        ) : null}
+
+        {!loading && hasMore ? (
+          <div className="flex items-center justify-center pt-2">
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              disabled={loadingMore}
+              onClick={() => void loadGallery({ append: true, offset: items.length })}
+            >
+              {loadingMore ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+              {loadingMore ? '加载中…' : `加载更多（已显示 ${items.length} / ${total} 张）`}
+            </Button>
           </div>
         ) : null}
       </section>
@@ -735,9 +815,10 @@ export function ImagesPage() {
             <div className="grid md:grid-cols-[1.35fr_1fr]">
               <div className="flex items-center justify-center bg-black/90 p-4">
                 <img
-                  src={lightboxItem.dataUrl}
+                  src={lightboxItem.imageUrl}
                   alt={lightboxItem.prompt}
                   className="max-h-[75vh] w-auto rounded-lg object-contain"
+                  decoding="async"
                 />
               </div>
               <div className="flex flex-col justify-between space-y-4 p-5">
@@ -771,6 +852,9 @@ export function ImagesPage() {
                     <Badge variant="mono" className="text-[10.5px]">{lightboxItem.aspectRatio}</Badge>
                     {lightboxItem.width && lightboxItem.height ? (
                       <Badge variant="muted" className="text-[10.5px]">{lightboxItem.width}×{lightboxItem.height}</Badge>
+                    ) : null}
+                    {lightboxItem.sizeBytes ? (
+                      <Badge variant="muted" className="text-[10.5px]">{formatBytes(lightboxItem.sizeBytes)}</Badge>
                     ) : null}
                   </div>
                 </div>
@@ -818,7 +902,7 @@ export function ImagesPage() {
         open={Boolean(deleteTarget)}
         onOpenChange={(open) => (!open ? setDeleteTarget(null) : null)}
         title="删除画廊作品？"
-        description="将从 SQLite 画廊永久删除该图片，此操作不可撤销。"
+        description="将永久删除该画廊记录与本地图片文件，此操作不可撤销。"
         confirmText="删除"
         destructive
         onConfirm={() => (deleteTarget ? void deleteSingle(deleteTarget) : undefined)}

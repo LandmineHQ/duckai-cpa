@@ -105,6 +105,7 @@ export function createServer(options = {}) {
   if (!imageGallery && store.dataDir) {
     try {
       imageGallery = createImageGalleryStore({ dataDir: store.dataDir, logger });
+      void imageGallery.init?.().catch(() => {});
     } catch {
       imageGallery = null;
     }
@@ -610,6 +611,7 @@ export function createServer(options = {}) {
   server.getUpstreamHealth = getUpstreamHealth;
   server.queue = queue;
   server.sessions = sessions;
+  server.imageGallery = imageGallery;
   server.identity = identity;
   server.proxy = proxy;
   server.identities = identities;

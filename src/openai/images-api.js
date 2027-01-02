@@ -356,7 +356,7 @@ async function persistImage(ctx, image, params, extra = {}) {
     try {
       await ctx.imageCache.indexImage({
         id: saved.id,
-        b64: saved.b64,
+        b64: image.b64,
         model: saved.model,
         identityId: ctx.log.identityId ?? null,
         width: saved.width,
@@ -433,7 +433,7 @@ async function resolveEditTarget(ctx, { referenceImages, galleryImageId, model }
   const cache = ctx.imageCache || null;
 
   if (galleryImageId) {
-    const record = gallery ? await gallery.get(galleryImageId) : null;
+    const record = gallery ? await gallery.get(galleryImageId, { includeB64: true }) : null;
     if (!record) throw notFound(`Gallery image "${galleryImageId}" not found`, 'image_not_found');
     const session = cache ? await cache.getSessionByImage(record.id) : null;
     return { record, match: 'gallery_image_id', session };
@@ -446,7 +446,7 @@ async function resolveEditTarget(ctx, { referenceImages, galleryImageId, model }
   if (exact) {
     // 参考图本身也是一条 hash 记录（alias → 它生成的产出图）；先解析别名再取画廊记录。
     const resolved = cache.resolveAlias ? await cache.resolveAlias(exact) : exact;
-    const record = await gallery.get(resolved.id);
+    const record = await gallery.get(resolved.id, { includeB64: true });
     if (record) {
       return {
         record,
@@ -461,7 +461,7 @@ async function resolveEditTarget(ctx, { referenceImages, galleryImageId, model }
     const resolved = cache.resolveAlias ? await cache.resolveAlias(similar.entry) : similar.entry;
     // 注意：`gallery.get` 对参考图自身记录（`ref_*`）返回 null，因此这里已天然排除
     // 「无有效别名的参考图」被当成命中；只有真正解析到画廊作品才算 perceptual。
-    const record = await gallery.get(resolved.id);
+    const record = await gallery.get(resolved.id, { includeB64: true });
     if (record) {
       return {
         record,
@@ -911,13 +911,46 @@ export async function handleImageContent(ctx, id) {
       code: 'invalid_image_token'
     });
   }
-  const item = await gallery.get(id);
-  if (!item) throw notFound(`Image "${id}" not found`, 'image_not_found');
-  const buffer = Buffer.from(item.b64 || '', 'base64');
-  const extension = item.format === 'jpeg' ? 'jpg' : item.format || 'png';
-  ctx.text(200, buffer, item.mimeType || imageMimeType(item.format), {
-    'Cache-Control': 'private, max-age=300',
-    'Content-Disposition': `inline; filename="${item.id}.${extension}"`
+  const variant = ctx.query.get('variant') === 'thumb' ? 'thumb' : 'orig';
+  const download = ctx.query.get('download') === '1' || ctx.query.get('download') === 'true';
+  const binary =
+    typeof gallery.readBinary === 'function'
+      ? await gallery.readBinary(id, { variant })
+      : await (async () => {
+          const item = await gallery.get(id, { includeB64: true });
+          if (!item) return null;
+          const buffer = Buffer.from(item.b64 || '', 'base64');
+          return {
+            buffer,
+            format: item.format || 'png',
+            mimeType: item.mimeType || imageMimeType(item.format),
+            sizeBytes: buffer.length,
+            etag: null,
+            item
+          };
+        })();
+  if (!binary) throw notFound(`Image "${id}" not found`, 'image_not_found');
+
+  const cacheControl = 'private, max-age=300';
+  const ifNoneMatch = String(ctx.req?.headers?.['if-none-match'] || '');
+  if (!download && binary.etag && ifNoneMatch.includes(binary.etag)) {
+    ctx.head(304, {
+      ETag: binary.etag,
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return;
+  }
+
+  const extension = binary.format === 'jpeg' ? 'jpg' : binary.format || 'png';
+  const disposition = download
+    ? `attachment; filename="${binary.item.id}.${extension}"`
+    : `inline; filename="${binary.item.id}.${extension}"`;
+  ctx.text(200, binary.buffer, binary.mimeType, {
+    'Cache-Control': cacheControl,
+    ...(binary.etag ? { ETag: binary.etag } : {}),
+    'Content-Disposition': disposition,
+    'X-Content-Type-Options': 'nosniff'
   });
 }
 

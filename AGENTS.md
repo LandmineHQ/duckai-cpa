@@ -1,7 +1,7 @@
 # AGENTS.md — duckai-cpa 项目指南（面向后续开发者与协作者）
 
 > 本文件是 **项目级** 约定。优先级：用户即时指令 > 本文件。
-> 最后更新：2026-12-30（v2.72）。改代码前先读本文件相应章节。
+> 最后更新：2027-01-02（v2.73）。改代码前先读本文件相应章节。
 
 ## 1. 项目是什么
 
@@ -144,6 +144,7 @@ data/                运行时数据（不入库；含敏感文件）
 - **JSON 持久化（v2.40）**：SQLite 为唯一列表/状态存储；不要再新增 JSON 快照。当前只保留 `data/config.json`（运行配置）、
   `data/identity.json`（全局身份密钥）、`data/pairing.json`（恢复码）。连接测试会话/压缩摘要/统计/managed keys 已分别写入
   `test_sessions`、`chat_summaries`、`meta.stats.*`、`meta.keys.managed`（旧 JSON 仅首启导入一次，随后可归档到 `data/legacy-json-archive/`）。
+- **图片工坊存储与分发（v2.73）**：SQLite `image_gallery` 仅保存元数据与文件路径（`file_path`/`thumb_path`/`size_bytes`/`thumb_bytes`/`sha256`，`b64` 固定空串），原图二进制存于 `<dataDir>/images/orig/<id>.<ext>`，纯 JS 缩略图（≤480px JPEG）存于 `<dataDir>/images/thumb/<id>.jpg`；历史 `image_gallery.b64` 记录在启动后台分批（或访问时按需）自动落盘迁移并 `VACUUM`。`GET /admin/api/images/gallery`（默认 `limit=24`）及 `POST /admin/api/images/generate` **严禁内嵌 `b64`/`dataUrl`**，改为返回桶化 HMAC 签名 URL（`imageUrl`/`thumbUrl`/`downloadUrl`），由 `GET /admin/api/images/content/:id`（支持 `?sig=` / Admin 鉴权、`?variant=thumb`、`?download=1`、`ETag`/`304`、`Cache-Control`）按需输出二进制。
 - **session id 展示（v2.40）**：连接测试 header/列表与会话历史详情/列表都展示完整 session id（可复制）；无 X-Session-Id 的 v1 请求历史 key 为 `auto:<hash>`。
 - **Responses 生图（v2.40/v2.44）**：`/v1/responses` 只有图片时必须补 message item + output_text；下一轮 input 里的 `image_generation_call` 必须接受，并保留为真实 image part（v2.44 起不再转文本占位），JPEG 转 PNG ≤512px 后转发。
 - **客户端工具桥（v2.44/v2.45）**：OpenAI `tools[].function` 重新支持，但**只做 client 模式**（客户端本地执行，

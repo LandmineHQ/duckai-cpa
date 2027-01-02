@@ -74,6 +74,14 @@ export function formatNumber(value: number | null | undefined): string {
   }
 }
 
+export function formatBytes(bytes: number | null | undefined): string {
+  const size = Number(bytes);
+  if (!Number.isFinite(size) || size < 0) return '—';
+  if (size < 1024) return `${Math.round(size)} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export function formatUptime(totalSeconds: number | null | undefined): string {
   const seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
   if (seconds < 60) return `${seconds} 秒`;

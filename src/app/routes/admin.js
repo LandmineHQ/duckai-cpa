@@ -1,6 +1,8 @@
 /** Admin routes: capture (public), /admin/api thin wrapper, /admin static UI (Phase 2, behavior unchanged). */
 import path from 'node:path';
 import { handleAdminRequest } from '../../admin/routes.js';
+import { handleAdminImageContent } from '../../admin/routes/images.js';
+import { badRequest } from '../../openai/errors.js';
 import { authorizeAdmin } from '../http/auth.js';
 import { applyCaptureCors } from '../http/cors.js';
 import { requireMethod } from '../http/router.js';
@@ -16,6 +18,19 @@ export function createAdminRoutes({ config, webDir, serviceName }) {
         ctx.log.record = false;
         const { handleSubscriptionCapture } = await import('../../admin/subscriptions-routes.js');
         await handleSubscriptionCapture(ctx);
+      }
+    },
+    {
+      // v2.73：图片工坊二进制内容端点（支持 HMAC ?sig= 或管理鉴权；不刷爆 admin 日志）
+      path: '/admin/api/images/content',
+      prefix: true,
+      handler: async (ctx) => {
+        requireMethod(ctx, ['GET', 'HEAD'], 'GET, HEAD');
+        ctx.log.record = false;
+        const rest = ctx.pathname.slice('/admin/api/images/content'.length).replace(/^\/+/, '');
+        const id = decodeURIComponent(rest.split('/')[0] || '');
+        if (!id) throw badRequest('image id is required', 'id', 'image_id_required');
+        await handleAdminImageContent(ctx, id, config);
       }
     },
     {

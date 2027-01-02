@@ -198,10 +198,28 @@ export function createImageUrlSigner({ dataDir, logger = null, ttlSeconds = 3600
   const ttlMs = Math.max(60, Math.trunc(Number(ttlSeconds) || 3600)) * 1000;
 
   return {
-    /** @returns {Promise<{ token: string, expiresAt: number }>} */
-    async sign(imageId) {
+    /**
+     * 签发图片访问 token。
+     * @param {string} imageId
+     * @param {{ stableBucketMs?: number, ttlMs?: number }} [options]
+     *   `stableBucketMs > 0` 时把过期时间对齐到时间桶边界，避免每次刷新画廊 URL 变化导致浏览器缓存失效。
+     * @returns {Promise<{ token: string, expiresAt: number }>}
+     */
+    async sign(imageId, options = {}) {
       const key = await getKey();
-      const expiresAt = Date.now() + ttlMs;
+      const effectiveTtl =
+        Number.isFinite(Number(options.ttlMs)) && Number(options.ttlMs) >= 60_000
+          ? Math.trunc(Number(options.ttlMs))
+          : ttlMs;
+      const bucketMs =
+        Number.isFinite(Number(options.stableBucketMs)) && Number(options.stableBucketMs) >= 60_000
+          ? Math.trunc(Number(options.stableBucketMs))
+          : 0;
+      const now = Date.now();
+      const expiresAt =
+        bucketMs > 0
+          ? Math.ceil((now + Math.max(bucketMs, Math.trunc(effectiveTtl / 2))) / bucketMs) * bucketMs
+          : now + effectiveTtl;
       return { token: `${expiresAt}.${signatureFor(key, imageId, expiresAt)}`, expiresAt };
     },
     /** @returns {Promise<boolean>} */

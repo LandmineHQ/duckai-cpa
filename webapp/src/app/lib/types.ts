@@ -342,8 +342,13 @@ export interface GalleryImageItem {
   mimeType: string;
   width?: number | null;
   height?: number | null;
-  b64: string;
-  dataUrl: string;
+  sizeBytes?: number | null;
+  thumbBytes?: number | null;
+  hasThumb?: boolean;
+  sha256?: string | null;
+  imageUrl: string;
+  thumbUrl: string;
+  downloadUrl: string;
   upstreamImageId?: string | null;
   moderationToken?: string | null;
   parentId?: string | null;

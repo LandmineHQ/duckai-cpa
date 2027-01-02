@@ -1911,3 +1911,37 @@ epoch 2 / system `null` 且 canonical 仅剩 `Q3`；纯函数 `diffSession({ req
 
 - 本轮未消耗真实 duck.ai 对话额度进行人工浏览器点击验收；前端交互与渲染已通过 `build-check.mjs`（16/16）、`npm test` 中的全部 `web-*.test.js`（jsdom 挂载真实构建产物）以及 `page-check.mjs` 静态资源与 API 契约检查覆盖。
 - 真实对话调用时不同模型对原生 `/summarize` 的实际 404 拉黑与后续自动回退行为，已通过 `tests/dynamic-model-catalog.test.js`（委托真实 `src/duck/compact.js#summarizeMessages`）离线验证。
+
+---
+
+## 2.72 v2.73 图片工坊：磁盘二进制存储、缩略图与按需加载重构（2027-01-02）
+
+### 2.72.1 根因与重构方案
+
+- **原问题**：`image_gallery` 表将完整图片以 base64 文本存在 SQLite `b64` 列，且 `GET /admin/api/images/gallery?limit=80` 一次性为全部 80 张图同时内嵌 `b64` 与 `dataUrl`（两份 base64），导致首屏响应达数百 MB、主线程解析卡顿、无法利用浏览器缓存与懒加载。
+- **存储重构**（`src/db.js`、`src/admin/image-gallery.js`、`src/duck/image-convert.js`）：
+  - SQLite `image_gallery` 仅保留轻量元数据及 `file_path`、`thumb_path`、`size_bytes`、`thumb_bytes`、`sha256`（新写入 `b64 = ''`）；
+  - 原图二进制原子落盘到 `<dataDir>/images/orig/<id>.<ext>`，纯 JS 区域均值缩放生成 ≤480px JPEG 缩略图落盘到 `<dataDir>/images/thumb/<id>.jpg`（无原生依赖，兼容 Node 24 / Bun exe / Alpine Docker）；
+  - 历史 `image_gallery.b64` 记录在启动后台分批（以及访问时按需）自动迁移落盘、清空 `b64` 并执行 `VACUUM` 回收库体积；缩略图按需懒生成并单飞去重；删除/批量删除同步清理磁盘原图与缩略图。
+- **读取与分发重构**（`src/app/routes/admin.js`、`src/admin/routes/images.js`、`src/openai/images-api.js`、`src/openai/image-cache.js`）：
+  - `GET /admin/api/images/gallery`（默认 `limit=24`）、`GET /admin/api/images/gallery/:id`、`POST /admin/api/images/generate` 仅返回元数据与桶化 HMAC 签名 URL（`imageUrl`、`thumbUrl`、`downloadUrl`），严禁内嵌 `b64` / `dataUrl`；
+  - 新增 `GET /admin/api/images/content/:id`（支持 `?sig=` 签名或管理鉴权、不记录 admin 访问日志、支持 `?variant=thumb|orig`、`?download=1`、强 `ETag` + `If-None-Match` 304、`Cache-Control: private, max-age=3600`）；
+  - `/v1/images/content/:id?token=...` 同步改用 `gallery.readBinary()` 直接输出磁盘二进制与 `ETag`/304；`parentId` 微调与 `/v1/images/edits` 仍通过 `gallery.get(id, { includeB64: true })` 按需还原原图。
+- **前端重构**（`webapp/src/app/pages/images.tsx`、`webapp/src/app/lib/types.ts`、`webapp/src/app/lib/format.ts`）：
+  - 首屏改为 `limit=24&offset=0`，支持服务端防抖搜索、风格筛选与「加载更多」分页；
+  - 网格卡片与微调参考预览加载 `thumbUrl`（`loading="lazy" decoding="async"`），Lightbox 弹窗按需加载原图 `imageUrl` 并显示文件大小，下载改走 `downloadUrl`。
+
+### 2.72.2 实测验收结果
+
+| 检查项 | 命令 | 结果 |
+| --- | --- | --- |
+| 前端 TypeScript 检查 | `npm run typecheck` | **PASS（0 错误）** |
+| 前端构建与契约 | `npm run build:web && node scripts/build-check.mjs` | **PASS（16 passed, 0 failed）** |
+| 图片工坊专项测试 | `node --test --test-isolation=none tests/image-gallery.test.js` | **4 / 4 PASS**（含无 base64 断言、磁盘原图/缩略图、ETag 304、签名/Bearer 鉴权、`parentId` 回放、分页筛选、删除清理、旧版 `b64` 按需+批量迁移与 `VACUUM`） |
+| 图片编辑与保活测试 | `tests/openai-images.test.js`、`tests/openai-image-edits-v270.test.js`、`tests/cdn-keepalive.test.js`、`tests/no-json-snapshots.test.js` | **37 / 37 PASS** |
+| mock 冒烟 | `node scripts/smoke.js --mock --search` | **PASS（9 passed, 0 failed, 0 skipped）** |
+| 全量离线测试 | `npm test` | **702 / 702 PASS，fail 0**（365.5 s） |
+
+### 2.72.3 未覆盖项说明
+
+- 本轮未在生产域名 `https://duckai.landmine.online` 或真实浏览器中对存量生产 `duckai.db` 执行实机点击验证；生产库升级后，旧版 `image_gallery.b64` 记录会在服务启动后台自动分批落盘并 `VACUUM`，首屏访问旧图时也可即时迁移并懒生成缩略图。

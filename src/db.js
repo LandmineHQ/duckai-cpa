@@ -221,7 +221,12 @@ CREATE TABLE IF NOT EXISTS image_gallery (
   mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
   width INTEGER,
   height INTEGER,
-  b64 TEXT NOT NULL,
+  b64 TEXT NOT NULL DEFAULT '',
+  file_path TEXT,
+  thumb_path TEXT,
+  size_bytes INTEGER,
+  thumb_bytes INTEGER,
+  sha256 TEXT,
   upstream_image_id TEXT,
   moderation_token TEXT,
   parent_id TEXT,
@@ -323,6 +328,15 @@ export async function openDatabase(options = {}) {
     if (!imageHashColumns.has('alias_image_id')) {
       db.exec('ALTER TABLE image_hashes ADD COLUMN alias_image_id TEXT');
     }
+    // v2.73：图片工坊二进制文件存储与缩略图（兼容旧版 b64 列）
+    const imageGalleryColumns = new Set(
+      db.prepare('PRAGMA table_info(image_gallery)').all().map((column) => column.name)
+    );
+    if (!imageGalleryColumns.has('file_path')) db.exec('ALTER TABLE image_gallery ADD COLUMN file_path TEXT');
+    if (!imageGalleryColumns.has('thumb_path')) db.exec('ALTER TABLE image_gallery ADD COLUMN thumb_path TEXT');
+    if (!imageGalleryColumns.has('size_bytes')) db.exec('ALTER TABLE image_gallery ADD COLUMN size_bytes INTEGER');
+    if (!imageGalleryColumns.has('thumb_bytes')) db.exec('ALTER TABLE image_gallery ADD COLUMN thumb_bytes INTEGER');
+    if (!imageGalleryColumns.has('sha256')) db.exec('ALTER TABLE image_gallery ADD COLUMN sha256 TEXT');
   } catch (error) {
     options.logger?.warn?.('[db] failed to init sqlite', { error: error.message });
     throw error;

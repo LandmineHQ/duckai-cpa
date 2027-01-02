@@ -1,11 +1,12 @@
 /**
  * 图片工坊 Admin API (/admin/api/images/*):
  *   GET    /admin/api/images/presets
- *   GET    /admin/api/images/gallery
- *   GET    /admin/api/images/gallery/:id
+ *   GET    /admin/api/images/gallery           (v2.73: 仅返回元数据 + 签名二进制 URL，不含 base64)
+ *   GET    /admin/api/images/gallery/:id       (仅元数据 + URL)
  *   DELETE /admin/api/images/gallery/:id
  *   POST   /admin/api/images/gallery/bulk-delete
- *   POST   /admin/api/images/generate
+ *   POST   /admin/api/images/generate          (返回元数据 + URL)
+ *   GET    /admin/api/images/content/:id       (二进制原图/缩略图，支持 ?sig= / Bearer、ETag 304、?variant=thumb、?download=1)
  */
 import { adminCatalogItems, ensureCatalogLoaded, modelSupportsTool, resolveModel } from '../../openai/models.js';
 import {
@@ -18,7 +19,11 @@ import {
 import { normalizeMessageImages } from '../../openai/image-context.js';
 import { detectImageFormat, normalizeFormat } from '../../duck/image-format.js';
 import { badRequest, notFound, OpenAIError } from '../../openai/errors.js';
+import { authorizeAdmin } from '../../app/http/auth.js';
 import { requireMethod } from './helpers.js';
+
+const GALLERY_SIGN_BUCKET_MS = 30 * 60 * 1000;
+const GALLERY_SIGN_TTL_MS = 2 * 60 * 60 * 1000;
 
 function ensureGallery(ctx) {
   if (!ctx.imageGallery) {
@@ -29,6 +34,99 @@ function ensureGallery(ctx) {
     });
   }
   return ctx.imageGallery;
+}
+
+function matchesIfNoneMatch(headerValue, etag) {
+  if (!headerValue || !etag) return false;
+  const cleanTarget = String(etag).trim();
+  const candidates = String(headerValue)
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return candidates.some((candidate) => {
+    if (candidate === '*') return true;
+    const stripped = candidate.startsWith('W/') ? candidate.slice(2).trim() : candidate;
+    return stripped === cleanTarget;
+  });
+}
+
+async function attachGalleryUrls(ctx, item) {
+  if (!item) return null;
+  const encodedId = encodeURIComponent(item.id);
+  const basePath = `/admin/api/images/content/${encodedId}`;
+  let sigParam = '';
+  if (ctx.imageSigner && typeof ctx.imageSigner.sign === 'function') {
+    try {
+      const signed = await ctx.imageSigner.sign(item.id, {
+        stableBucketMs: GALLERY_SIGN_BUCKET_MS,
+        ttlMs: GALLERY_SIGN_TTL_MS
+      });
+      if (signed?.token) sigParam = `sig=${encodeURIComponent(signed.token)}`;
+    } catch {
+      sigParam = '';
+    }
+  }
+  const join = (params) => {
+    const query = params.filter(Boolean).join('&');
+    return query ? `${basePath}?${query}` : basePath;
+  };
+  return {
+    ...item,
+    imageUrl: join([sigParam]),
+    thumbUrl: join(['variant=thumb', sigParam]),
+    downloadUrl: join(['download=1', sigParam])
+  };
+}
+
+/**
+ * `GET /admin/api/images/content/:id`：按需输出磁盘二进制原图或缩略图。
+ * - 带 `?sig=` 时校验 HMAC 签名（无效/过期返回 403，不触发前端 401 登出）；
+ * - 不带 `?sig=` 时要求管理鉴权（Bearer 或 `?token=`）；
+ * - 支持 `?variant=thumb|orig`、`?download=1`、`ETag` / `If-None-Match` 304。
+ */
+export async function handleAdminImageContent(ctx, id, config) {
+  const gallery = ensureGallery(ctx);
+  const sig = ctx.query.get('sig');
+  if (sig) {
+    const valid = ctx.imageSigner ? await ctx.imageSigner.verify(id, sig) : false;
+    if (!valid) {
+      throw new OpenAIError('Invalid or expired image URL', {
+        status: 403,
+        type: 'permission_error',
+        code: 'invalid_image_token'
+      });
+    }
+  } else {
+    authorizeAdmin(ctx, config);
+  }
+
+  const variant = ctx.query.get('variant') === 'thumb' ? 'thumb' : 'orig';
+  const download = ctx.query.get('download') === '1' || ctx.query.get('download') === 'true';
+  const binary = await gallery.readBinary(id, { variant });
+  if (!binary) throw notFound(`Image "${id}" not found`, 'image_not_found');
+
+  const cacheControl = 'private, max-age=3600';
+  const ifNoneMatch = ctx.req?.headers?.['if-none-match'];
+  if (!download && binary.etag && matchesIfNoneMatch(ifNoneMatch, binary.etag)) {
+    ctx.head(304, {
+      ETag: binary.etag,
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff'
+    });
+    return;
+  }
+
+  const ext = binary.format === 'jpeg' ? 'jpg' : binary.format || 'png';
+  const disposition = download
+    ? `attachment; filename="duckai-${binary.item.id}.${ext}"`
+    : `inline; filename="duckai-${binary.item.id}.${ext}"`;
+
+  ctx.text(200, binary.buffer, binary.mimeType, {
+    'Cache-Control': cacheControl,
+    ...(binary.etag ? { ETag: binary.etag } : {}),
+    'Content-Disposition': disposition,
+    'X-Content-Type-Options': 'nosniff'
+  });
 }
 
 /**
@@ -76,15 +174,18 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
     const gallery = ensureGallery(ctx);
     if (parts.length === 2) {
       requireMethod(ctx, ['GET', 'HEAD']);
+      const rawLimit = ctx.query.get('limit');
+      const rawOffset = ctx.query.get('offset');
       const list = await gallery.list({
-        limit: Number(ctx.query.get('limit')) || 60,
-        offset: Number(ctx.query.get('offset')) || 0,
+        limit: rawLimit !== null ? Number(rawLimit) : 24,
+        offset: rawOffset !== null ? Number(rawOffset) : 0,
         style: ctx.query.get('style') || null,
         model: ctx.query.get('model') || null,
         q: ctx.query.get('q') || null
       });
+      const items = await Promise.all(list.items.map((item) => attachGalleryUrls(ctx, item)));
       const stats = await gallery.stats();
-      ctx.json(200, { ok: true, ...list, stats });
+      ctx.json(200, { ok: true, ...list, items, stats });
       return;
     }
     if (parts.length === 3 && parts[2] === 'bulk-delete') {
@@ -111,7 +212,7 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
       requireMethod(ctx, ['GET', 'HEAD']);
       const item = await gallery.get(id);
       if (!item) throw notFound(`Image "${id}" not found`, 'image_not_found');
-      ctx.json(200, { ok: true, item });
+      ctx.json(200, { ok: true, item: await attachGalleryUrls(ctx, item) });
       return;
     }
   }
@@ -139,7 +240,7 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
 
     let parentRecord = null;
     if (parentId) {
-      parentRecord = await gallery.get(parentId);
+      parentRecord = await gallery.get(parentId, { includeB64: true });
       if (!parentRecord) throw notFound(`参考作品 "${parentId}" 不存在`, 'parent_not_found');
     }
 
@@ -258,13 +359,13 @@ export async function handleImagesAdmin(ctx, parts, method, route) {
         parentId: parentRecord?.id || null,
         latencyMs
       });
-      if (saved) savedItems.push(saved);
+      if (saved) savedItems.push(await attachGalleryUrls(ctx, saved));
       // v2.70：画廊产出同样进入图片缓存（供 /v1/images/edits 的 sha256 / dHash 命中）。
       if (saved && ctx.imageCache) {
         try {
           await ctx.imageCache.indexImage({
             id: saved.id,
-            b64: saved.b64,
+            b64: img.b64,
             model: saved.model,
             identityId: ctx.log.identityId ?? null,
             width: saved.width,
